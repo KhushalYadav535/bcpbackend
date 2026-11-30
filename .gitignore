@@ -1,0 +1,21 @@
+# Node dependencies
+node_modules/
+
+# Environment variables (secrets, DB URLs, JWT keys)
+.env
+.env.*
+!.env.example
+
+# Ephemeral evidence, quarantine, chunks, reports, exports & sample storage
+storage/
+
+# Logs & Test artifacts
+logs/
+*.log
+npm-debug.log*
+coverage/
+.nyc_output/
+
+# OS
+.DS_Store
+Thumbs.db
