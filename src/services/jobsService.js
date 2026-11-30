@@ -72,6 +72,20 @@ export async function runComplianceHousekeeping() {
           entityType: 'compliance_records',
           entityId: rec.id,
         });
+        if (daysLeft <= 0) {
+          await notifyRoleUsers(client, {
+            roles: ['RO_CHECKER', 'HO_SUPERVISOR'],
+            regionId: rec.region_id,
+            eventType: 'REFRESH_DUE',
+            title: `Branch Refresh Due (${rec.record_code})`,
+            titleHi: `शाखा नवीनीकरण देय (${rec.record_code})`,
+            message: `Branch record ${rec.record_code} reached refresh due date and requires updated branch submission.`,
+            messageHi: `शाखा रिकॉर्ड ${rec.record_code} की नवीनीकरण तिथि आ गई है।`,
+            severity: 'URGENT',
+            entityType: 'compliance_records',
+            entityId: rec.id,
+          });
+        }
         summary.refreshRemindersSent += 1;
       }
     }

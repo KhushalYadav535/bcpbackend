@@ -117,7 +117,7 @@ async function issueSessionAndResponse(
         challengeId: chInsert.rows[0].id,
         deviceId: device.id,
         deviceName: device.device_name,
-        devOtpHint: env.allowDemoAuth ? otpCode : undefined,
+        devOtpHint: env.showDevOtpHint ? otpCode : undefined,
       };
     }
   } else {
@@ -160,7 +160,7 @@ async function issueSessionAndResponse(
       challengeId: chInsert.rows[0].id,
       authMethod,
       deviceFingerprint: fp,
-      devOtpHint: env.allowDemoAuth ? otpCode : undefined,
+      devOtpHint: env.showDevOtpHint ? otpCode : undefined,
     };
   }
 
@@ -269,7 +269,7 @@ router.post(
         challengeId: ch.rows[0].id,
         expiresAt: ch.rows[0].expires_at,
         maskedDestination: user.email,
-        devOtpHint: env.allowDemoAuth ? otpCode : undefined,
+        devOtpHint: env.showDevOtpHint ? otpCode : undefined,
       };
     });
 

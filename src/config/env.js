@@ -26,6 +26,9 @@ export const env = {
   allowDemoAuth:
     process.env.ALLOW_DEMO_AUTH === 'true' ||
     (process.env.NODE_ENV || 'development') !== 'production',
+  showDevOtpHint:
+    process.env.ENABLE_DEV_OTP_HINT === 'true' ||
+    (process.env.NODE_ENV || 'development') !== 'production',
   uploadDir: path.resolve(rootDir, process.env.UPLOAD_DIR || './storage/evidence'),
   quarantineDir: path.resolve(rootDir, process.env.QUARANTINE_DIR || './storage/quarantine'),
   reportDir: path.resolve(rootDir, process.env.REPORT_DIR || './storage/reports'),

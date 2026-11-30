@@ -321,28 +321,41 @@ router.post(
   })
 );
 
-// 7. HO Approver Pending Queue (with Active version comparison)
+// 7. HO Approver Pending Queue (with Active version comparison + applicability impact preview)
 router.get(
   '/pending-approvals',
   requireAuth,
   requireRoles('HO_APPROVER', 'HO_SUPERVISOR', 'SYSTEM_ADMIN'),
   asyncHandler(async (_req, res) => {
-    const pvRes = await query(
-      `SELECT pv.*, p.code AS parameter_code, p.category,
-              u_sub.full_name AS submitted_by_name, u_cre.full_name AS created_by_name,
-              (SELECT row_to_json(act) FROM (
-                SELECT * FROM parameter_versions actv
-                WHERE actv.parameter_id = pv.parameter_id AND actv.status = 'ACTIVE'
-                LIMIT 1
-              ) act) AS active_version
-       FROM parameter_versions pv
-       JOIN parameters p ON p.id = pv.parameter_id
-       LEFT JOIN users u_sub ON u_sub.id = pv.submitted_by
-       LEFT JOIN users u_cre ON u_cre.id = pv.created_by
-       WHERE pv.status = 'PENDING_APPROVAL'
-       ORDER BY pv.created_at ASC`
-    );
-    res.json({ pendingParameters: pvRes.rows });
+    const [pvRes, brRes] = await Promise.all([
+      query(
+        `SELECT pv.*, p.code AS parameter_code, p.category,
+                u_sub.full_name AS submitted_by_name, u_cre.full_name AS created_by_name,
+                (SELECT row_to_json(act) FROM (
+                  SELECT * FROM parameter_versions actv
+                  WHERE actv.parameter_id = pv.parameter_id AND actv.status = 'ACTIVE'
+                  LIMIT 1
+                ) act) AS active_version
+         FROM parameter_versions pv
+         JOIN parameters p ON p.id = pv.parameter_id
+         LEFT JOIN users u_sub ON u_sub.id = pv.submitted_by
+         LEFT JOIN users u_cre ON u_cre.id = pv.created_by
+         WHERE pv.status = 'PENDING_APPROVAL'
+         ORDER BY pv.created_at ASC`
+      ),
+      query('SELECT id, code, name, category, attributes FROM branches WHERE is_active = true ORDER BY code ASC'),
+    ]);
+
+    const pendingParameters = pvRes.rows.map((pv) => {
+      const matched = brRes.rows.filter((b) => evaluateApplicability(b, pv.applicability_rules));
+      return {
+        ...pv,
+        applicable_branch_count: matched.length,
+        applicable_branch_codes: matched.map((b) => b.code),
+      };
+    });
+
+    res.json({ pendingParameters });
   })
 );
 

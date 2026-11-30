@@ -56,11 +56,9 @@ export async function computeBranchScore(branchId, asOf = new Date().toISOString
   const { versionNumber, settings } = await getSettingsAsOf(asOf);
   const pointsMap = settings.scorePoints || DEFAULT_SYSTEM_SETTINGS.scorePoints;
 
-  // Fetch all perpetual records for the branch created on or before `asOf`
   const recRes = await query(
     `SELECT cr.id, cr.record_code, cr.parameter_id, p.code AS parameter_code, p.category,
             pv.title, pv.is_critical, pv.weight,
-            -- Latest decision on or before asOf
             (
               SELECT jsonb_build_object(
                 'decision_type', rd.decision_type,
@@ -73,7 +71,6 @@ export async function computeBranchScore(branchId, asOf = new Date().toISOString
               ORDER BY rd.decided_at DESC
               LIMIT 1
             ) AS latest_decision,
-            -- Latest ACCEPTED or ACCEPTED_WITH_OBSERVATION decision on or before asOf
             (
               SELECT jsonb_build_object(
                 'decision_type', rd.decision_type,
@@ -182,6 +179,8 @@ export async function computeBranchScore(branchId, asOf = new Date().toISOString
   const categories = Object.values(categoryBreakdown).map((c) => ({
     category: c.category,
     score: c.totalWeight > 0 ? Math.round((c.weightedPoints / c.totalWeight) * 100) / 100 : 0,
+    weightedPoints: c.weightedPoints,
+    totalWeight: c.totalWeight,
     acceptedCount: c.accepted,
     totalCount: c.total,
   }));
@@ -219,6 +218,8 @@ export async function computeScopeDashboardScores({
         scoringConfigVersion: 1,
         bankScore: 0,
         bankGrade: 'D',
+        bankRawGrade: 'D',
+        bankCappedByCriticalGap: false,
         branches: [],
         regions: [],
         categoryRanking: [],
@@ -241,18 +242,20 @@ export async function computeScopeDashboardScores({
     params
   );
 
+  // Compute branch scores concurrently across pool
+  const scoresList = await Promise.all(
+    branchesRes.rows.map((b) => computeBranchScore(b.id, asOf))
+  );
+
   const branchScores = [];
   let configVersion = 1;
   const catAcc = {};
   const regAcc = {};
 
-  for (const b of branchesRes.rows) {
-    const s = await computeBranchScore(b.id, asOf);
+  branchesRes.rows.forEach((b, idx) => {
+    const s = scoresList[idx];
     configVersion = s.scoringConfigVersion;
-    branchScores.push({
-      ...b,
-      ...s,
-    });
+    branchScores.push({ ...b, ...s });
 
     if (!regAcc[b.region_id]) {
       regAcc[b.region_id] = {
@@ -268,13 +271,20 @@ export async function computeScopeDashboardScores({
 
     for (const c of s.categories) {
       if (!catAcc[c.category]) {
-        catAcc[c.category] = { category: c.category, scores: [], accepted: 0, total: 0 };
+        catAcc[c.category] = {
+          category: c.category,
+          weightedPoints: 0,
+          totalWeight: 0,
+          accepted: 0,
+          total: 0,
+        };
       }
-      catAcc[c.category].scores.push(c.score);
+      catAcc[c.category].weightedPoints += c.weightedPoints || 0;
+      catAcc[c.category].totalWeight += c.totalWeight || 0;
       catAcc[c.category].accepted += c.acceptedCount;
       catAcc[c.category].total += c.totalCount;
     }
-  }
+  });
 
   const regions = Object.values(regAcc).map((r) => {
     const mean =
@@ -298,16 +308,21 @@ export async function computeScopeDashboardScores({
         ) / 100
       : 0;
 
+  // Apply the exact same critical-gap grade cap rule consistently at bank/scope level
+  const anyCriticalGap = branchScores.some((b) => b.criticalGapCount > 0);
   const { settings } = await getSettingsAsOf(asOf);
-  const bankGradeInfo = computeGrade(bankScore, settings.gradeBands, false, settings.criticalGradeCap);
+  const bankGradeInfo = computeGrade(
+    bankScore,
+    settings.gradeBands,
+    anyCriticalGap,
+    settings.criticalGradeCap
+  );
 
   const categoryRanking = Object.values(catAcc)
     .map((c) => ({
       category: c.category,
       meanScore:
-        c.scores.length > 0
-          ? Math.round((c.scores.reduce((a, x) => a + x, 0) / c.scores.length) * 100) / 100
-          : 0,
+        c.totalWeight > 0 ? Math.round((c.weightedPoints / c.totalWeight) * 100) / 100 : 0,
       acceptedCount: c.accepted,
       totalCount: c.total,
     }))
@@ -318,6 +333,8 @@ export async function computeScopeDashboardScores({
     scoringConfigVersion: configVersion,
     bankScore,
     bankGrade: bankGradeInfo.grade,
+    bankRawGrade: bankGradeInfo.rawGrade,
+    bankCappedByCriticalGap: bankGradeInfo.cappedByCriticalGap,
     branchCount: branchScores.length,
     branches: branchScores,
     regions,
@@ -327,18 +344,18 @@ export async function computeScopeDashboardScores({
 
 export async function computeScoreTrends({ branchIds = null, points = 6 }) {
   const now = new Date();
-  const series = [];
+  const timestamps = [];
   for (let i = points - 1; i >= 0; i -= 1) {
     const d = new Date(now.getTime() - i * 14 * 24 * 60 * 60 * 1000);
-    const iso = d.toISOString();
-    const label = d.toISOString().slice(0, 10);
-    const snap = await computeScopeDashboardScores({ branchIds, asOf: iso });
-    series.push({
-      date: label,
-      bankScore: snap.bankScore,
-      scoringConfigVersion: snap.scoringConfigVersion,
-      regions: snap.regions,
-    });
+    timestamps.push({ iso: d.toISOString(), date: d.toISOString().slice(0, 10) });
   }
-  return series;
+  const snaps = await Promise.all(
+    timestamps.map((t) => computeScopeDashboardScores({ branchIds, asOf: t.iso }))
+  );
+  return timestamps.map((t, idx) => ({
+    date: t.date,
+    bankScore: snaps[idx].bankScore,
+    scoringConfigVersion: snaps[idx].scoringConfigVersion,
+    regions: snaps[idx].regions,
+  }));
 }

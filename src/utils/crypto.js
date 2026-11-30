@@ -5,14 +5,26 @@ export function sha256Hex(input) {
   return crypto.createHash('sha256').update(input).digest('hex');
 }
 
+/**
+ * Deterministic JSON serialization that matches PostgreSQL JSONB normalization
+ * (omits undefined object keys and normalizes array undefined entries to null).
+ */
 export function canonicalJson(value) {
-  if (value === null || typeof value !== 'object') {
+  if (value === null || value === undefined) {
+    return 'null';
+  }
+  if (typeof value !== 'object') {
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
+  if (value instanceof Date) {
+    return JSON.stringify(value.toISOString());
   }
-  const keys = Object.keys(value).sort();
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined ? 'null' : canonicalJson(v))).join(',')}]`;
+  }
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort();
   return `{${keys
     .map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`)
     .join(',')}}`;

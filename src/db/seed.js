@@ -47,8 +47,35 @@ async function renderSampleImageBuffer({ title, subtitle, badgeColor = '#1E3A8A'
   return sharp(Buffer.from(svg)).jpeg({ quality: 90 }).toBuffer();
 }
 
-export async function seedDatabase() {
+export async function seedDatabase({ reset = false } = {}) {
   await runMigrations();
+
+  if (reset) {
+    console.log('[seed] Reset requested; clearing seeded portal tables...');
+    const tablesRes = await migrationPool.query(`
+      SELECT tablename
+      FROM pg_tables
+      WHERE schemaname = 'public'
+        AND tablename <> 'schema_migrations'
+      ORDER BY tablename
+    `);
+    if (tablesRes.rows.length > 0) {
+      const tableList = tablesRes.rows.map((r) => `"${r.tablename}"`).join(', ');
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        try {
+          await migrationPool.query(`TRUNCATE TABLE ${tableList} RESTART IDENTITY CASCADE`);
+          break;
+        } catch (err) {
+          if ((err.code === '40P01' || err.code === '55P03') && attempt < 5) {
+            console.log(`[seed] Lock contention during truncate (attempt ${attempt}), retrying...`);
+            await new Promise((r) => setTimeout(r, 600 * attempt));
+            continue;
+          }
+          throw err;
+        }
+      }
+    }
+  }
 
   const existing = await pool.query('SELECT COUNT(*)::int AS cnt FROM regions');
   if (existing.rows[0].cnt > 0) {
@@ -951,7 +978,7 @@ export async function seedDatabase() {
       [branchMap['BR001'].id, paramMap['RBI-LOCK-03'].param.id]
     );
 
-    await client.query(
+    const obs1Res = await client.query(
       `INSERT INTO auditor_observations (
         visit_id, branch_id, record_id, auditor_user_id, severity, title, description, is_frozen, ho_decision, created_at
       ) VALUES (
@@ -959,11 +986,12 @@ export async function seedDatabase() {
         'Locker Room Emergency Exit Partially Obstructed',
         'During physical inspection, archive cartons were stacked near the secondary emergency exit of the locker room.',
         true, 'PENDING', NOW() - INTERVAL '10 days'
-      )`,
+      )
+      RETURNING id`,
       [visit1.rows[0].id, branchMap['BR001'].id, lockRecRes.rows[0].id, userMap['EMP-AUD01'].id]
     );
 
-    await client.query(
+    const obs2Res = await client.query(
       `INSERT INTO auditor_observations (
         visit_id, branch_id, record_id, auditor_user_id, severity, title, description, is_frozen, ho_decision,
         ho_decided_by, ho_decision_comment, ho_decided_at, created_at
@@ -973,7 +1001,8 @@ export async function seedDatabase() {
         'Bilingual printed KYC leaflets were low in the customer waiting lounge.',
         true, 'NOTED', $5, 'Branch instructed to restock leaflets from regional stationery store.', NOW() - INTERVAL '8 days',
         NOW() - INTERVAL '10 days'
-      )`,
+      )
+      RETURNING id`,
       [
         visit1.rows[0].id,
         branchMap['BR001'].id,
@@ -981,6 +1010,14 @@ export async function seedDatabase() {
         userMap['EMP-AUD01'].id,
         userMap['EMP-HOSUP'].id,
       ]
+    );
+
+    await client.query(
+      `INSERT INTO auditor_observation_clarifications (observation_id, author_id, author_role, note, created_at)
+       VALUES
+         ($1, $3, 'BRANCH_USER', 'Locker corridor archive boxes shifted to ground-floor record room; exit door is now unobstructed.', NOW() - INTERVAL '9 days'),
+         ($2, $4, 'RO_CHECKER', 'Regional stationery requisition IND-4429 dispatched 500 bilingual KYC leaflets to BR001.', NOW() - INTERVAL '7 days')`,
+      [obs1Res.rows[0].id, obs2Res.rows[0].id, userMap['EMP-BR001'].id, userMap['EMP-RO01'].id]
     );
 
     // 10. Seed sample notifications
@@ -1018,7 +1055,8 @@ export async function seedDatabase() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  seedDatabase()
+  const reset = process.argv.includes('--reset');
+  seedDatabase({ reset })
     .then(async () => {
       await pool.end();
       await migrationPool.end();

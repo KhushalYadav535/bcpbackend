@@ -30,6 +30,7 @@ router.get(
       `SELECT b.id AS branch_id, b.code AS branch_code, b.name AS branch_name, b.latitude, b.longitude,
               r.code AS region_code, r.name AS region_name,
               aa.id AS assignment_id, aa.auditor_user_id, aa.valid_from, aa.valid_to,
+              (aa.id IS NOT NULL AND aa.valid_from <= CURRENT_DATE AND aa.valid_to >= CURRENT_DATE) AS assignment_currently_valid,
               u.full_name AS auditor_name, u.employee_code AS auditor_code,
               (SELECT row_to_json(v) FROM (
                 SELECT * FROM auditor_visits av
@@ -46,13 +47,9 @@ router.get(
       params
     );
 
-    const today = new Date().toISOString().slice(0, 10);
     const coverage = rowsRes.rows.map((row) => {
       let coverageStatus = 'NO_AUDITOR';
-      const activeAssignment =
-        row.assignment_id &&
-        String(row.valid_from).slice(0, 10) <= today &&
-        String(row.valid_to).slice(0, 10) >= today;
+      const activeAssignment = Boolean(row.assignment_currently_valid);
 
       if (row.latest_visit?.status === 'IN_PROGRESS') {
         coverageStatus = 'VISIT_IN_PROGRESS';
@@ -339,7 +336,7 @@ router.post(
       return {
         challengeId: ch.rows[0].id,
         expiresAt: ch.rows[0].expires_at,
-        devOtpHint: env.allowDemoAuth ? otpCode : undefined,
+        devOtpHint: env.showDevOtpHint ? otpCode : undefined,
       };
     });
 

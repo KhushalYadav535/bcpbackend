@@ -418,6 +418,14 @@ export async function analyzeAndStoreEvidence(
 
   const evidence = insertRes.rows[0];
 
+  if (buffer.length <= 10 * 1024 * 1024) {
+    await client.query(
+      `INSERT INTO evidence_blobs (evidence_id, file_bytes)
+       VALUES ($1, $2) ON CONFLICT (evidence_id) DO NOTHING`,
+      [evidence.id, buffer]
+    );
+  }
+
   const usageRes = await client.query(
     `SELECT COALESCE(SUM(file_size), 0)::bigint AS used_bytes
      FROM evidence_files

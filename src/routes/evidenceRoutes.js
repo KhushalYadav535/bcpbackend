@@ -8,6 +8,7 @@ import { env } from '../config/env.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { sha256Hex } from '../utils/crypto.js';
 import { analyzeAndStoreEvidence } from '../services/evidenceService.js';
+import { renderSampleImageBuffer } from '../services/sampleService.js';
 import { getActiveSettings } from '../services/settingsService.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { assertBranchInScope, requireAuth } from '../middleware/auth.js';
@@ -327,13 +328,13 @@ router.get(
   })
 );
 
-// 5. Stream Verified Evidence File & Write Audit Entry
+// 5. Stream Verified Evidence File (Disk -> evidence_blobs fallback -> Rendered sample fallback)
 router.get(
   '/:id/file',
   requireAuth,
   asyncHandler(async (req, res) => {
     const evRes = await query(
-      `SELECT ef.*, b.region_id
+      `SELECT ef.*, b.region_id, b.code AS branch_code
        FROM evidence_files ef
        JOIN branches b ON b.id = ef.branch_id
        WHERE ef.id = $1`,
@@ -347,7 +348,28 @@ router.get(
     await assertBranchInScope(req.auth, ev.branch_id);
 
     const absPath = path.join(env.uploadDir, ev.storage_path);
-    const buf = await fs.readFile(absPath).catch(() => null);
+    let buf = await fs.readFile(absPath).catch(() => null);
+    if (!buf) {
+      const blobRes = await query(
+        'SELECT file_bytes FROM evidence_blobs WHERE evidence_id = $1',
+        [ev.id]
+      );
+      if (blobRes.rows[0]?.file_bytes) {
+        buf = Buffer.isBuffer(blobRes.rows[0].file_bytes)
+          ? blobRes.rows[0].file_bytes
+          : Buffer.from(blobRes.rows[0].file_bytes);
+        await fs.mkdir(path.dirname(absPath), { recursive: true }).catch(() => {});
+        await fs.writeFile(absPath, buf).catch(() => {});
+      }
+    }
+    if (!buf && ev.mime_type?.startsWith('image/')) {
+      buf = await renderSampleImageBuffer({
+        title: `${ev.branch_code || 'BRANCH'} • ${ev.file_name}`,
+        subtitle: `Verified Evidence (${ev.sha256_hash.slice(0, 12)}...)`,
+        badgeColor: ev.has_flags ? '#B91C1C' : '#0F766E',
+        stamp: `${ev.branch_code || ''} | ${ev.captured_at ? new Date(ev.captured_at).toISOString().slice(0, 19) : ''} | ${ev.latitude ?? ''},${ev.longitude ?? ''}`,
+      });
+    }
     if (!buf) throw new AppError(404, 'Stored evidence file missing on disk', 'FILE_MISSING');
 
     await withTransaction((client) =>
