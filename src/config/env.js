@@ -50,4 +50,6 @@ export const env = {
   s3QuarantineBucket: process.env.S3_QUARANTINE_BUCKET || 'bcp-quarantine',
   s3EvidenceBucket: process.env.S3_EVIDENCE_BUCKET || 'bcp-evidence-worm',
   enableBackgroundJobs: process.env.ENABLE_BACKGROUND_JOBS !== 'false',
+  minMobileVersion: process.env.MIN_MOBILE_VERSION || '1.0.0',
+  latestMobileVersion: process.env.LATEST_MOBILE_VERSION || '1.0.0',
 };

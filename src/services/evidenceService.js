@@ -337,19 +337,65 @@ export async function analyzeAndStoreEvidence(
     });
   }
 
-  if (
+  const integrityTriggered = Boolean(
     deviceInfo?.mockLocation ||
-    deviceInfo?.isEmulator ||
-    deviceInfo?.isRooted ||
-    deviceInfo?.tampered ||
-    String(exifTags.Software || '').toLowerCase().includes('photoshop')
-  ) {
+      deviceInfo?.isEmulator ||
+      deviceInfo?.isRooted ||
+      deviceInfo?.tampered ||
+      deviceInfo?.playIntegrityFailed ||
+      String(exifTags.Software || '').toLowerCase().includes('photoshop')
+  );
+
+  if (integrityTriggered) {
     flags.push({
       code: 'DEVICE_INTEGRITY',
       severity: 'CRITICAL',
       message: 'Device integrity check failed (mock GPS / emulator / rooted / edited software tag)',
       details: { deviceInfo, exifSoftware: exifTags.Software || null },
     });
+
+    if (settings.integrityBlocksCapture === true) {
+      const rejIntRes = await client.query(
+        `INSERT INTO evidence_files (
+          branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
+          file_name, mime_type, file_size, storage_path, quarantine_path, sha256_hash,
+          evidence_status, scan_status, storage_tier, flags, has_flags, year
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'REJECTED','CLEAN','HOT',$12,true,$13)
+        RETURNING *`,
+        [
+          branch.id,
+          recordId,
+          recordVersionId,
+          auditorObservationId,
+          uploadedBy,
+          fileName,
+          mimeType,
+          buffer.length,
+          quarantineRel,
+          quarantineRel,
+          sha256Hash,
+          JSON.stringify(flags),
+          year,
+        ]
+      );
+
+      await writeAuditLog(client, {
+        actorUserId: uploadedBy,
+        actorRole,
+        action: 'EVIDENCE_INTEGRITY_BLOCKED',
+        entityType: 'evidence_files',
+        entityId: rejIntRes.rows[0].id,
+        branchId: branch.id,
+        regionId: branch.region_id,
+        payload: { sha256Hash, deviceInfo },
+      });
+
+      return {
+        rejected: true,
+        reason: 'Device integrity policy blocked evidence capture (integrityBlocksCapture enabled)',
+        evidence: rejIntRes.rows[0],
+      };
+    }
   }
 
   if (

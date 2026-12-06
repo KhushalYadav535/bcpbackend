@@ -31,150 +31,176 @@ function encodeCursor(offset) {
   return Buffer.from(JSON.stringify({ offset }), 'utf8').toString('base64url');
 }
 
-// 1. Register List with status counts, "Who Needs to Act", and Cursor Pagination
-router.get(
-  '/',
-  requireAuth,
-  asyncHandler(async (req, res) => {
-    const params = [];
-    const scope = buildBranchScopeClause(req.auth, 'b', params);
-    const conds = [scope.clause];
+// 1. Register List with status counts, "Who Needs to Act", incremental ?since=, and Cursor Pagination
+export async function listRegistersHandler(req, res) {
+  const params = [];
+  const scope = buildBranchScopeClause(req.auth, 'b', params);
+  const conds = [scope.clause];
+  const branchIdParam = req.params.branchId || req.query.branchId;
+  const includeSchema = req.query.includeSchema === 'true' || Boolean(req.params.branchId);
 
-    if (req.query.branchId) {
-      params.push(req.query.branchId);
-      conds.push(`cr.branch_id = $${params.length}::uuid`);
-    }
-    if (req.query.regionId) {
-      params.push(req.query.regionId);
-      conds.push(`b.region_id = $${params.length}::uuid`);
-    }
-    if (req.query.status) {
-      params.push(req.query.status);
-      conds.push(`cr.lifecycle_status = $${params.length}`);
-    }
-    if (req.query.category) {
-      params.push(req.query.category);
-      conds.push(`p.category = $${params.length}`);
-    }
-    if (req.query.dueForRefresh === 'true') {
-      conds.push('cr.due_for_refresh = true');
-    }
-    if (req.query.slaBreached === 'true') {
-      conds.push('cr.ro_sla_breached = true');
-    }
-    if (req.query.repeatReturn === 'true') {
-      conds.push('cr.return_count_90d >= 3');
-    }
-    if (req.query.actor) {
-      if (req.query.actor === 'BRANCH') {
-        conds.push(
-          "(cr.lifecycle_status IN ('NOT_CAPTURED', 'RETURNED_TO_BRANCH') OR cr.due_for_refresh = true)"
-        );
-      } else if (req.query.actor === 'RO') {
-        conds.push("cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO')");
-      } else if (req.query.actor === 'HO') {
-        conds.push('(cr.return_count_90d >= 3 OR cr.ro_sla_breached = true)');
-      }
-    }
-    if (req.query.search) {
-      params.push(`%${req.query.search.trim()}%`);
+  if (branchIdParam) {
+    params.push(branchIdParam);
+    conds.push(`cr.branch_id = $${params.length}::uuid`);
+  }
+  if (req.query.regionId) {
+    params.push(req.query.regionId);
+    conds.push(`b.region_id = $${params.length}::uuid`);
+  }
+  if (req.query.status) {
+    params.push(req.query.status);
+    conds.push(`cr.lifecycle_status = $${params.length}`);
+  }
+  if (req.query.category) {
+    params.push(req.query.category);
+    conds.push(`p.category = $${params.length}`);
+  }
+  if (req.query.dueForRefresh === 'true') {
+    conds.push('cr.due_for_refresh = true');
+  }
+  if (req.query.slaBreached === 'true') {
+    conds.push('cr.ro_sla_breached = true');
+  }
+  if (req.query.repeatReturn === 'true') {
+    conds.push('cr.return_count_90d >= 3');
+  }
+  if (req.query.since) {
+    const parsedSince = new Date(String(req.query.since));
+    if (!Number.isNaN(parsedSince.getTime())) {
+      params.push(parsedSince.toISOString());
       conds.push(
-        `(cr.record_code ILIKE $${params.length} OR p.code ILIKE $${params.length} OR pv.title ILIKE $${params.length} OR b.name ILIKE $${params.length} OR b.code ILIKE $${params.length})`
+        `(cr.updated_at > $${params.length}::timestamptz OR rv_latest.submitted_at > $${params.length}::timestamptz OR rd_latest.decided_at > $${params.length}::timestamptz)`
       );
     }
-
-    const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 300);
-    const offset = decodeCursor(req.query.cursor) ?? 0;
-
-    params.push(limit + 1);
-    const limitIdx = params.length;
-    params.push(offset);
-    const offsetIdx = params.length;
-
-    const whereSql = conds.join(' AND ');
-
-    const rowsRes = await query(
-      `SELECT cr.*,
-              b.code AS branch_code, b.name AS branch_name, b.name_hi AS branch_name_hi,
-              b.region_id, b.latitude AS branch_latitude, b.longitude AS branch_longitude,
-              r.code AS region_code, r.name AS region_name,
-              p.code AS parameter_code, p.category, p.category_hi,
-              pv.version_number AS parameter_version_number,
-              pv.title AS parameter_title, pv.title_hi AS parameter_title_hi,
-              pv.is_critical, pv.weight, pv.rbi_circular_ref, pv.refresh_period_days,
-              rv_latest.response_type AS latest_response_type,
-              rv_latest.submitted_at AS latest_submitted_at,
-              rv_latest.submitted_by AS latest_submitted_by,
-              u_sub.full_name AS latest_submitted_by_name,
-              rd_latest.decision_type AS last_decision_type,
-              rd_latest.reason_code AS last_return_reason_code,
-              rd_latest.comment AS last_decision_comment,
-              rd_latest.decided_at AS last_decided_at,
-              (SELECT COUNT(*)::int FROM evidence_files ef WHERE ef.record_version_id = cr.latest_version_id AND ef.has_flags = true) AS latest_flag_count,
-              (SELECT status FROM record_drafts d WHERE d.record_id = cr.id AND d.user_id = '${req.auth.user.id}' LIMIT 1) AS my_draft_status
-       FROM compliance_records cr
-       JOIN branches b ON b.id = cr.branch_id
-       JOIN regions r ON r.id = b.region_id
-       JOIN parameters p ON p.id = cr.parameter_id
-       JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
-       LEFT JOIN record_versions rv_latest ON rv_latest.id = cr.latest_version_id
-       LEFT JOIN users u_sub ON u_sub.id = rv_latest.submitted_by
-       LEFT JOIN LATERAL (
-         SELECT decision_type, reason_code, comment, decided_at
-         FROM record_decisions
-         WHERE record_id = cr.id
-         ORDER BY decided_at DESC LIMIT 1
-       ) rd_latest ON true
-       WHERE ${whereSql}
-       ORDER BY
-         CASE WHEN cr.lifecycle_status = 'REFERRED_TO_RO' THEN 0
-              WHEN cr.lifecycle_status = 'RETURNED_TO_BRANCH' THEN 1
-              WHEN cr.due_for_refresh THEN 2
-              WHEN cr.lifecycle_status = 'NOT_CAPTURED' THEN 3
-              WHEN cr.lifecycle_status = 'PENDING_RO_CHECK' THEN 4
-              ELSE 5 END,
-         cr.updated_at DESC,
-         cr.id ASC
-       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
-      params
+  }
+  if (req.query.actor) {
+    if (req.query.actor === 'BRANCH') {
+      conds.push(
+        "(cr.lifecycle_status IN ('NOT_CAPTURED', 'RETURNED_TO_BRANCH') OR cr.due_for_refresh = true)"
+      );
+    } else if (req.query.actor === 'RO') {
+      conds.push("cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO')");
+    } else if (req.query.actor === 'HO') {
+      conds.push('(cr.return_count_90d >= 3 OR cr.ro_sla_breached = true)');
+    }
+  }
+  if (req.query.search) {
+    params.push(`%${req.query.search.trim()}%`);
+    conds.push(
+      `(cr.record_code ILIKE $${params.length} OR p.code ILIKE $${params.length} OR pv.title ILIKE $${params.length} OR b.name ILIKE $${params.length} OR b.code ILIKE $${params.length})`
     );
+  }
 
-    const hasMore = rowsRes.rows.length > limit;
-    const items = hasMore ? rowsRes.rows.slice(0, limit) : rowsRes.rows;
+  const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 300);
+  const offset = decodeCursor(req.query.cursor) ?? 0;
 
-    const scopeParams = [];
-    const baseScope = buildBranchScopeClause(req.auth, 'b', scopeParams);
-    const countsRes = await query(
-      `SELECT
-         COUNT(*)::int AS total,
-         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'NOT_CAPTURED')::int AS not_captured,
-         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'PENDING_RO_CHECK')::int AS pending_ro_check,
-         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED')::int AS accepted,
-         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED_WITH_OBSERVATION')::int AS accepted_with_observation,
-         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'RETURNED_TO_BRANCH')::int AS returned_to_branch,
-         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'REFERRED_TO_RO')::int AS referred_to_ro,
-         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'WITHDRAWN')::int AS withdrawn,
-         COUNT(*) FILTER (WHERE cr.due_for_refresh = true)::int AS due_for_refresh,
-         COUNT(*) FILTER (WHERE cr.ro_sla_breached = true)::int AS sla_breached,
-         COUNT(*) FILTER (WHERE cr.return_count_90d >= 3)::int AS repeat_returns_3x,
-         COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('NOT_CAPTURED', 'RETURNED_TO_BRANCH') OR cr.due_for_refresh = true)::int AS action_branch,
-         COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO'))::int AS action_ro,
-         COUNT(*) FILTER (WHERE cr.return_count_90d >= 3 OR cr.ro_sla_breached = true)::int AS action_ho
-       FROM compliance_records cr
-       JOIN branches b ON b.id = cr.branch_id
-       WHERE ${baseScope.clause}`,
-      scopeParams
-    );
+  params.push(limit + 1);
+  const limitIdx = params.length;
+  params.push(offset);
+  const offsetIdx = params.length;
 
-    res.json({
-      records: items,
-      summary: countsRes.rows[0],
-      pageInfo: {
-        limit,
-        hasMore,
-        nextCursor: hasMore ? encodeCursor(offset + limit) : null,
-      },
-    });
+  const whereSql = conds.join(' AND ');
+  const schemaCols = includeSchema
+    ? ', pv.guidance_text, pv.guidance_text_hi, pv.sample_photo_url, pv.fields_schema, rv_latest.field_responses AS latest_field_responses'
+    : '';
+
+  const rowsRes = await query(
+    `SELECT cr.*,
+            b.code AS branch_code, b.name AS branch_name, b.name_hi AS branch_name_hi,
+            b.region_id, b.latitude AS branch_latitude, b.longitude AS branch_longitude,
+            r.code AS region_code, r.name AS region_name,
+            p.code AS parameter_code, p.category, p.category_hi,
+            pv.version_number AS parameter_version_number,
+            pv.title AS parameter_title, pv.title_hi AS parameter_title_hi,
+            pv.is_critical, pv.weight, pv.rbi_circular_ref, pv.refresh_period_days${schemaCols},
+            rv_latest.response_type AS latest_response_type,
+            rv_latest.submitted_at AS latest_submitted_at,
+            rv_latest.submitted_by AS latest_submitted_by,
+            u_sub.full_name AS latest_submitted_by_name,
+            rd_latest.decision_type AS last_decision_type,
+            rd_latest.reason_code AS last_return_reason_code,
+            rd_latest.comment AS last_decision_comment,
+            rd_latest.decided_at AS last_decided_at,
+            (SELECT COUNT(*)::int FROM evidence_files ef WHERE ef.record_version_id = cr.latest_version_id AND ef.has_flags = true) AS latest_flag_count,
+            (SELECT status FROM record_drafts d WHERE d.record_id = cr.id AND d.user_id = '${req.auth.user.id}' LIMIT 1) AS my_draft_status
+     FROM compliance_records cr
+     JOIN branches b ON b.id = cr.branch_id
+     JOIN regions r ON r.id = b.region_id
+     JOIN parameters p ON p.id = cr.parameter_id
+     JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
+     LEFT JOIN record_versions rv_latest ON rv_latest.id = cr.latest_version_id
+     LEFT JOIN users u_sub ON u_sub.id = rv_latest.submitted_by
+     LEFT JOIN LATERAL (
+       SELECT decision_type, reason_code, comment, decided_at
+       FROM record_decisions
+       WHERE record_id = cr.id
+       ORDER BY decided_at DESC LIMIT 1
+     ) rd_latest ON true
+     WHERE ${whereSql}
+     ORDER BY
+       CASE WHEN cr.lifecycle_status = 'REFERRED_TO_RO' THEN 0
+            WHEN cr.lifecycle_status = 'RETURNED_TO_BRANCH' THEN 1
+            WHEN cr.due_for_refresh THEN 2
+            WHEN cr.lifecycle_status = 'NOT_CAPTURED' THEN 3
+            WHEN cr.lifecycle_status = 'PENDING_RO_CHECK' THEN 4
+            ELSE 5 END,
+       cr.updated_at DESC,
+       cr.id ASC
+     LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+    params
+  );
+
+  const hasMore = rowsRes.rows.length > limit;
+  const items = hasMore ? rowsRes.rows.slice(0, limit) : rowsRes.rows;
+
+  const scopeParams = [];
+  const baseScope = buildBranchScopeClause(req.auth, 'b', scopeParams);
+  if (branchIdParam) {
+    scopeParams.push(branchIdParam);
+  }
+  const branchSummaryFilter = branchIdParam ? ` AND cr.branch_id = $${scopeParams.length}::uuid` : '';
+  const countsRes = await query(
+    `SELECT
+       COUNT(*)::int AS total,
+       COUNT(*) FILTER (WHERE cr.lifecycle_status = 'NOT_CAPTURED')::int AS not_captured,
+       COUNT(*) FILTER (WHERE cr.lifecycle_status = 'PENDING_RO_CHECK')::int AS pending_ro_check,
+       COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED')::int AS accepted,
+       COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED_WITH_OBSERVATION')::int AS accepted_with_observation,
+       COUNT(*) FILTER (WHERE cr.lifecycle_status = 'RETURNED_TO_BRANCH')::int AS returned_to_branch,
+       COUNT(*) FILTER (WHERE cr.lifecycle_status = 'REFERRED_TO_RO')::int AS referred_to_ro,
+       COUNT(*) FILTER (WHERE cr.lifecycle_status = 'WITHDRAWN')::int AS withdrawn,
+       COUNT(*) FILTER (WHERE cr.due_for_refresh = true)::int AS due_for_refresh,
+       COUNT(*) FILTER (WHERE cr.ro_sla_breached = true)::int AS sla_breached,
+       COUNT(*) FILTER (WHERE cr.return_count_90d >= 3)::int AS repeat_returns_3x,
+       COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('NOT_CAPTURED', 'RETURNED_TO_BRANCH') OR cr.due_for_refresh = true)::int AS action_branch,
+       COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO'))::int AS action_ro,
+       COUNT(*) FILTER (WHERE cr.return_count_90d >= 3 OR cr.ro_sla_breached = true)::int AS action_ho
+     FROM compliance_records cr
+     JOIN branches b ON b.id = cr.branch_id
+     WHERE ${baseScope.clause}${branchSummaryFilter}`,
+    scopeParams
+  );
+
+  res.json({
+    serverTime: new Date().toISOString(),
+    records: items,
+    summary: countsRes.rows[0],
+    pageInfo: {
+      limit,
+      hasMore,
+      nextCursor: hasMore ? encodeCursor(offset + limit) : null,
+    },
+  });
+}
+
+router.get('/', requireAuth, asyncHandler(listRegistersHandler));
+
+router.get(
+  '/branches/:branchId/register',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    await assertBranchInScope(req.auth, req.params.branchId);
+    return listRegistersHandler(req, res);
   })
 );
 

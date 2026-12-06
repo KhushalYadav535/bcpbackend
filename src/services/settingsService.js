@@ -25,6 +25,7 @@ export const DEFAULT_SYSTEM_SETTINGS = {
   minPhotoHeight: 480,
   obsEscalationDays: 7,
   similarPhotoMaxHammingDistance: 8,
+  integrityBlocksCapture: false,
 };
 
 export async function getActiveSettings(client = null) {

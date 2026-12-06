@@ -504,6 +504,16 @@ router.post(
   })
 );
 
+function compareSemver(a, b) {
+  const pa = String(a || '0.0.0').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0.0.0').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 // 5. Current authenticated user profile, roles & devices
 router.get(
   '/me',
@@ -517,12 +527,25 @@ router.get(
       'SELECT preferred_language, daily_digest, quiet_hours_start, quiet_hours_end FROM users WHERE id = $1',
       [req.auth.user.id]
     );
+    const clientPlatform = String(req.headers['x-app-platform'] || '').toLowerCase();
+    const clientVersion = req.headers['x-app-version'] ? String(req.headers['x-app-version']) : null;
+    const updateRequired =
+      clientPlatform === 'android' && clientVersion
+        ? compareSemver(clientVersion, env.minMobileVersion) < 0
+        : false;
     res.json({
       user: { ...req.auth.user, ...(prefRes.rows[0] || {}) },
       roles: req.auth.roles,
       activeRole: req.auth.activeRole,
       auditorBranchIds: req.auth.auditorBranchIds,
       devices: devicesRes.rows,
+      appVersionPolicy: {
+        platform: 'android',
+        minVersion: env.minMobileVersion,
+        latestVersion: env.latestMobileVersion,
+        clientVersion,
+        updateRequired,
+      },
     });
   })
 );

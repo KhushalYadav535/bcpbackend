@@ -7,13 +7,15 @@ import { env } from './config/env.js';
 import { errorHandler } from './utils/errors.js';
 import { createRateLimiter } from './middleware/rateLimit.js';
 import authRoutes from './routes/authRoutes.js';
-import registerRoutes from './routes/registerRoutes.js';
+import registerRoutes, { listRegistersHandler } from './routes/registerRoutes.js';
 import evidenceRoutes from './routes/evidenceRoutes.js';
 import reviewRoutes from './routes/reviewRoutes.js';
 import parameterRoutes from './routes/parameterRoutes.js';
 import auditorRoutes from './routes/auditorRoutes.js';
 import scoringRoutes from './routes/scoringRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
+import { requireAuth, assertBranchInScope } from './middleware/auth.js';
+import { asyncHandler } from './utils/errors.js';
 
 export function createApp() {
   const app = express();
@@ -64,6 +66,15 @@ export function createApp() {
 
   app.use('/api/auth', generalLimiter, authRoutes);
   app.use('/api/registers', generalLimiter, registerRoutes);
+  app.get(
+    '/api/branches/:branchId/register',
+    generalLimiter,
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      await assertBranchInScope(req.auth, req.params.branchId);
+      return listRegistersHandler(req, res);
+    })
+  );
   app.use('/api/evidence', uploadLimiter, evidenceRoutes);
   app.use('/api/review', generalLimiter, reviewRoutes);
   app.use('/api/parameters', generalLimiter, parameterRoutes);

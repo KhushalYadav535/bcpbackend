@@ -176,14 +176,24 @@ router.get(
       [branchId]
     );
     const recordsRes = await query(
-      `SELECT cr.*, p.code AS parameter_code, p.category, pv.title, pv.title_hi,
-              pv.guidance_text, pv.is_critical, pv.fields_schema,
+      `SELECT cr.*, p.code AS parameter_code, p.category, p.category_hi, pv.title, pv.title_hi,
+              pv.guidance_text, pv.guidance_text_hi, pv.sample_photo_url, pv.is_critical, pv.fields_schema,
               rv.response_type AS latest_response_type, rv.field_responses AS latest_field_responses,
-              rv.submitted_at AS latest_submitted_at
+              rv.submitted_at AS latest_submitted_at,
+              rd_latest.decision_type AS last_decision_type,
+              rd_latest.reason_code AS last_return_reason_code,
+              rd_latest.comment AS last_decision_comment,
+              rd_latest.decided_at AS last_decided_at
        FROM compliance_records cr
        JOIN parameters p ON p.id = cr.parameter_id
        JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
        LEFT JOIN record_versions rv ON rv.id = cr.latest_version_id
+       LEFT JOIN LATERAL (
+         SELECT decision_type, reason_code, comment, decided_at
+         FROM record_decisions
+         WHERE record_id = cr.id
+         ORDER BY decided_at DESC LIMIT 1
+       ) rd_latest ON true
        WHERE cr.branch_id = $1
        ORDER BY p.category, p.code`,
       [branchId]
@@ -207,6 +217,7 @@ router.get(
 
     res.json({
       generatedAt: new Date().toISOString(),
+      serverTime: new Date().toISOString(),
       branch: branchRes.rows[0],
       records: recordsRes.rows,
       pastObservations: obsRes.rows,

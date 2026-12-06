@@ -215,11 +215,18 @@ test('RULE-12: Shared draft validator enforces NA reason, NC actionPlan/targetDa
   });
   assert.equal(compErrs.length, 2);
 
-  // Verify backend and frontend copies stay byte-for-byte identical
+  // Verify backend, frontend, root shared, and mobileapp copies stay byte-for-byte identical
   const bePath = path.resolve(__dirname, '../src/utils/complianceValidator.mjs');
-  const fePath = path.resolve(__dirname, '../../frontend/src/lib/complianceValidator.mjs');
-  if (fs.existsSync(fePath)) {
-    assert.equal(fs.readFileSync(bePath, 'utf8'), fs.readFileSync(fePath, 'utf8'));
+  const beContent = fs.readFileSync(bePath, 'utf8');
+  for (const rel of [
+    '../../frontend/src/lib/complianceValidator.mjs',
+    '../../shared/complianceValidator.mjs',
+    '../../mobileapp/src/shared/complianceValidator.mjs',
+  ]) {
+    const p = path.resolve(__dirname, rel);
+    if (fs.existsSync(p)) {
+      assert.equal(beContent, fs.readFileSync(p, 'utf8'), `RULE-12 validator drift in ${rel}`);
+    }
   }
 });
 

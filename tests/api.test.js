@@ -200,12 +200,9 @@ test('Dual-Authorized Exit Export: Admin requests -> Self-approve blocked -> HO 
 
 test('Rate limiter enforces 30 req/min on /api/evidence/* uploads', async () => {
   resetRateLimitsForTest();
-  const br1 = await demoLogin('aarav.mehta@demobank.in');
   let hit429 = false;
   for (let i = 0; i < 32; i += 1) {
-    const r = await request(app)
-      .get('/api/evidence/nonexistent-id')
-      .set('Authorization', `Bearer ${br1.body.token}`);
+    const r = await request(app).get('/api/evidence/00000000-0000-0000-0000-000000000000');
     if (r.status === 429) {
       hit429 = true;
       assert.equal(r.body.code, 'RATE_LIMIT_EXCEEDED');
@@ -214,6 +211,49 @@ test('Rate limiter enforces 30 req/min on /api/evidence/* uploads', async () => 
   }
   assert.equal(hit429, true);
   resetRateLimitsForTest();
+});
+
+test('Mobile contracts: GET /me appVersionPolicy & incremental GET /api/branches/:id/register?since=', async () => {
+  const br1 = await demoLogin('aarav.mehta@demobank.in');
+  const token = br1.body.token;
+
+  const outdatedMe = await request(app)
+    .get('/api/auth/me')
+    .set('Authorization', `Bearer ${token}`)
+    .set('X-App-Platform', 'android')
+    .set('X-App-Version', '0.5.0');
+  assert.equal(outdatedMe.status, 200);
+  assert.equal(outdatedMe.body.appVersionPolicy.updateRequired, true);
+
+  const currentMe = await request(app)
+    .get('/api/auth/me')
+    .set('Authorization', `Bearer ${token}`)
+    .set('X-App-Platform', 'android')
+    .set('X-App-Version', '1.0.0');
+  assert.equal(currentMe.status, 200);
+  assert.equal(currentMe.body.appVersionPolicy.updateRequired, false);
+
+  const regAll = await request(app)
+    .get('/api/registers')
+    .set('Authorization', `Bearer ${token}`);
+  assert.equal(regAll.status, 200);
+  assert.ok(regAll.body.serverTime);
+  const branchId = regAll.body.records[0].branch_id;
+
+  const fullBranch = await request(app)
+    .get(`/api/branches/${branchId}/register`)
+    .set('Authorization', `Bearer ${token}`);
+  assert.equal(fullBranch.status, 200);
+  assert.ok(fullBranch.body.records.length > 0);
+  assert.ok(Array.isArray(fullBranch.body.records[0].fields_schema));
+  assert.ok(fullBranch.body.serverTime);
+
+  const futureSince = new Date(Date.now() + 60_000).toISOString();
+  const incBranch = await request(app)
+    .get(`/api/branches/${branchId}/register?since=${encodeURIComponent(futureSince)}`)
+    .set('Authorization', `Bearer ${token}`);
+  assert.equal(incBranch.status, 200);
+  assert.equal(incBranch.body.records.length, 0);
 });
 
 test.after(async () => {

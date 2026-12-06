@@ -55,6 +55,14 @@ export function validateComplianceDraft({
         field: 'targetDate',
         message: 'Target rectification date is required for Non-Compliant responses',
       });
+    } else {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      if (String(targetDate).slice(0, 10) <= todayIso) {
+        errors.push({
+          field: 'targetDate',
+          message: 'Target rectification date must be in the future',
+        });
+      }
     }
   }
 

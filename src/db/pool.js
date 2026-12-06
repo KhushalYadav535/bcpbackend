@@ -6,17 +6,17 @@ const { Pool } = pg;
 // Runtime pool connects as restricted least-privilege role `bcp_app`
 export const pool = new Pool({
   connectionString: env.databaseUrl,
-  max: 20,
+  max: 10,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000,
+  connectionTimeoutMillis: 30000,
 });
 
 // Admin/migration pool used exclusively by DDL migrate.js and seed.js
 export const migrationPool = new Pool({
   connectionString: env.migrationDatabaseUrl,
-  max: 5,
+  max: 3,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000,
+  connectionTimeoutMillis: 30000,
 });
 
 pool.on('error', (err) => {
