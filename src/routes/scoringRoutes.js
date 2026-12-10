@@ -10,6 +10,7 @@ import {
   assertBranchInScope,
   buildBranchScopeClause,
   requireAuth,
+  requireTenantContext,
 } from '../middleware/auth.js';
 
 const router = express.Router();
@@ -18,6 +19,7 @@ const router = express.Router();
 router.get(
   '/dashboard',
   requireAuth,
+  requireTenantContext,
   asyncHandler(async (req, res) => {
     const asOf = req.query.asOf ? new Date(String(req.query.asOf)).toISOString() : new Date().toISOString();
     const regionId = req.query.regionId ? String(req.query.regionId) : null;
@@ -31,11 +33,16 @@ router.get(
     const scopedBranchIds = scopedBranchesRes.rows.map((r) => r.id);
 
     const dashboard = await computeScopeDashboardScores({
+      tenantId: req.auth.tenantId,
       branchIds: scopedBranchIds,
       regionId,
       asOf,
     });
-    const trends = await computeScoreTrends({ branchIds: scopedBranchIds, points: 6 });
+    const trends = await computeScoreTrends({
+      tenantId: req.auth.tenantId,
+      branchIds: scopedBranchIds,
+      points: 6,
+    });
 
     res.json({
       ...dashboard,
@@ -48,6 +55,7 @@ router.get(
 router.get(
   '/branches/:branchId',
   requireAuth,
+  requireTenantContext,
   asyncHandler(async (req, res) => {
     const { branchId } = req.params;
     await assertBranchInScope(req.auth, branchId);
@@ -55,12 +63,12 @@ router.get(
 
     const branchRes = await query(
       `SELECT b.*, r.code AS region_code, r.name AS region_name
-       FROM branches b JOIN regions r ON r.id = b.region_id WHERE b.id = $1`,
-      [branchId]
+       FROM branches b JOIN regions r ON r.id = b.region_id WHERE b.id = $1 AND b.tenant_id = $2::uuid`,
+      [branchId, req.auth.tenantId]
     );
     if (!branchRes.rows[0]) throw new AppError(404, 'Branch not found', 'NOT_FOUND');
 
-    const score = await computeBranchScore(branchId, asOf);
+    const score = await computeBranchScore(branchId, asOf, req.auth.tenantId);
 
     // Drill-down: every record with latest accepted / latest captured version & attached evidence photos
     const drillRes = await query(

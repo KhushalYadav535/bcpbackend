@@ -48,6 +48,7 @@ export async function createNotification(
   client,
   {
     userId,
+    tenantId = undefined,
     eventType,
     title,
     titleHi = '',
@@ -61,21 +62,23 @@ export async function createNotification(
 ) {
   const exec = client ? client.query.bind(client) : query;
 
-  const notifRes = await exec(
-    `INSERT INTO notifications (
-      user_id, event_type, title, title_hi, message, message_hi, severity, entity_type, entity_id
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-    RETURNING *`,
-    [userId, eventType, title, titleHi, message, messageHi, severity, entityType, entityId]
-  );
-  const notification = notifRes.rows[0];
-
   const userRes = await exec(
-    'SELECT email, phone, daily_digest, quiet_hours_start, quiet_hours_end FROM users WHERE id = $1',
+    'SELECT tenant_id, email, phone, daily_digest, quiet_hours_start, quiet_hours_end FROM users WHERE id = $1',
     [userId]
   );
   const user = userRes.rows[0];
-  if (!user) return notification;
+  if (!user) return null;
+
+  const resolvedTenantId = tenantId !== undefined ? tenantId : (user.tenant_id || null);
+
+  const notifRes = await exec(
+    `INSERT INTO notifications (
+      tenant_id, user_id, event_type, title, title_hi, message, message_hi, severity, entity_type, entity_id
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+    RETURNING *`,
+    [resolvedTenantId, userId, eventType, title, titleHi, message, messageHi, severity, entityType, entityId]
+  );
+  const notification = notifRes.rows[0];
 
   // Always record IN_APP delivery
   await exec(
@@ -175,6 +178,7 @@ export async function createNotification(
 export async function notifyRoleUsers(
   client,
   {
+    tenantId = undefined,
     roles,
     regionId = null,
     branchId = null,
@@ -190,11 +194,23 @@ export async function notifyRoleUsers(
   }
 ) {
   const exec = client ? client.query.bind(client) : query;
+
+  let resolvedTenantId = tenantId;
+  if (!resolvedTenantId && branchId) {
+    const bRes = await exec('SELECT tenant_id FROM branches WHERE id = $1', [branchId]);
+    resolvedTenantId = bRes.rows[0]?.tenant_id;
+  } else if (!resolvedTenantId && regionId) {
+    const rRes = await exec('SELECT tenant_id FROM regions WHERE id = $1', [regionId]);
+    resolvedTenantId = rRes.rows[0]?.tenant_id;
+  }
+  if (!resolvedTenantId) return;
+
   const res = await exec(
     `SELECT DISTINCT u.id
      FROM users u
      JOIN user_roles ur ON ur.user_id = u.id
      WHERE u.is_active = true
+       AND u.tenant_id = $4::uuid
        AND ur.is_active = true
        AND ur.valid_from <= CURRENT_DATE
        AND (ur.valid_to IS NULL OR ur.valid_to >= CURRENT_DATE)
@@ -204,13 +220,14 @@ export async function notifyRoleUsers(
          OR (ur.scope_type = 'REGION' AND ($2::uuid IS NULL OR ur.scope_region_id = $2::uuid))
          OR (ur.scope_type = 'BRANCH' AND ($3::uuid IS NULL OR ur.scope_branch_id = $3::uuid))
        )`,
-    [roles, regionId, branchId]
+    [roles, regionId, branchId, resolvedTenantId]
   );
 
   for (const row of res.rows) {
     if (excludeUserId && row.id === excludeUserId) continue;
     await createNotification(client, {
       userId: row.id,
+      tenantId: resolvedTenantId,
       eventType,
       title,
       titleHi,

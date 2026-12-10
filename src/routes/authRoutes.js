@@ -18,10 +18,53 @@ import {
 
 const router = express.Router();
 
+async function findLoginUser(identifier, tenantCode = null) {
+  const cleanId = String(identifier || '').trim();
+  const cleanTenant = tenantCode ? String(tenantCode).trim().toUpperCase() : null;
+  const res = await query(
+    `SELECT u.*, t.code AS tenant_code, t.name AS tenant_name, t.name_hi AS tenant_name_hi, t.status AS tenant_status
+     FROM users u
+     LEFT JOIN tenants t ON t.id = u.tenant_id
+     WHERE (LOWER(u.email) = LOWER($1) OR LOWER(u.employee_code) = LOWER($1) OR u.phone = $1 OR u.sso_subject = $1)
+       AND u.is_active = true
+       AND ($2::text IS NULL OR UPPER(t.code) = $2)
+     ORDER BY u.is_super_admin DESC, u.created_at ASC`,
+    [cleanId, cleanTenant]
+  );
+  if (res.rows.length > 1) {
+    throw new AppError(
+      409,
+      'Multiple tenant accounts match this identifier; please sign in using your email address or specify tenantCode',
+      'MULTIPLE_TENANT_MATCHES'
+    );
+  }
+  const user = res.rows[0] || null;
+  if (user && !user.is_super_admin && user.tenant_status === 'SUSPENDED') {
+    throw new AppError(403, 'Your organization tenant is currently suspended', 'TENANT_SUSPENDED');
+  }
+  return user;
+}
+
 async function issueSessionAndResponse(
   client,
   { user, deviceFingerprint, deviceName, platform, authMethod, mfaVerified, req, deviceBindOtp }
 ) {
+  let activeTenant = null;
+  if (!user.is_super_admin) {
+    const tRes = await client.query(
+      'SELECT id, code, name, name_hi, status FROM tenants WHERE id = $1',
+      [user.tenant_id]
+    );
+    activeTenant = tRes.rows[0] || null;
+    if (!activeTenant) {
+      throw new AppError(403, 'User has no valid assigned tenant', 'NO_TENANT');
+    }
+    if (activeTenant.status === 'SUSPENDED') {
+      throw new AppError(403, 'Tenant organization is currently suspended', 'TENANT_SUSPENDED');
+    }
+  }
+
+  const userTenantId = user.tenant_id || null;
   const roles = await loadActiveUserRoles(user.id, client);
   if (roles.length === 0) {
     throw new AppError(403, 'User has no active role within validity dates', 'NO_ACTIVE_ROLE');
@@ -73,6 +116,7 @@ async function issueSessionAndResponse(
       );
       device.is_trusted = true;
       await writeAuditLog(client, {
+        tenantId: userTenantId,
         actorUserId: user.id,
         actorRole: roles[0].role,
         action: 'DEVICE_BOUND',
@@ -83,7 +127,7 @@ async function issueSessionAndResponse(
         payload: { deviceFingerprint: fp, deviceName: device.device_name },
       });
     } else {
-      const { settings } = await getActiveSettings(client);
+      const { settings } = await getActiveSettings(client, userTenantId);
       const otpCode = generateOtp(6);
       const expiresAt = new Date(Date.now() + settings.otpExpiryMinutes * 60 * 1000);
       const chInsert = await client.query(
@@ -94,6 +138,7 @@ async function issueSessionAndResponse(
       );
       await createNotification(client, {
         userId: user.id,
+        tenantId: userTenantId,
         eventType: 'OTP',
         title: 'New Device Binding OTP',
         titleHi: 'नया डिवाइस बाइंडिंग ओटीपी',
@@ -105,6 +150,7 @@ async function issueSessionAndResponse(
         forceImmediate: true,
       });
       await writeAuditLog(client, {
+        tenantId: userTenantId,
         actorUserId: user.id,
         action: 'OTP_ISSUED',
         entityType: 'otp_challenges',
@@ -126,7 +172,7 @@ async function issueSessionAndResponse(
 
   // If MFA is required and not yet verified, issue MFA challenge
   if (needsMfa && !effectiveMfa) {
-    const { settings } = await getActiveSettings(client);
+    const { settings } = await getActiveSettings(client, userTenantId);
     const otpCode = generateOtp(6);
     const expiresAt = new Date(Date.now() + settings.otpExpiryMinutes * 60 * 1000);
     const chInsert = await client.query(
@@ -137,6 +183,7 @@ async function issueSessionAndResponse(
     );
     await createNotification(client, {
       userId: user.id,
+      tenantId: userTenantId,
       eventType: 'OTP',
       title: 'MFA Verification Code',
       titleHi: 'MFA सत्यापन कोड',
@@ -148,6 +195,7 @@ async function issueSessionAndResponse(
       forceImmediate: true,
     });
     await writeAuditLog(client, {
+      tenantId: userTenantId,
       actorUserId: user.id,
       action: 'MFA_CHALLENGE_ISSUED',
       entityType: 'otp_challenges',
@@ -186,6 +234,7 @@ async function issueSessionAndResponse(
   );
 
   await writeAuditLog(client, {
+    tenantId: userTenantId,
     actorUserId: user.id,
     actorRole: roles[0].role,
     action: 'LOGIN_SUCCESS',
@@ -207,7 +256,10 @@ async function issueSessionAndResponse(
       email: user.email,
       phone: user.phone,
       preferredLanguage: user.preferred_language,
+      tenantId: userTenantId,
+      isSuperAdmin: Boolean(user.is_super_admin),
     },
+    activeTenant,
     roles,
     activeRole: roles[0].role,
     deviceId: device.id,
@@ -220,23 +272,17 @@ router.post(
   asyncHandler(async (req, res) => {
     const schema = z.object({
       identifier: z.string().min(2),
+      tenantCode: z.string().optional(),
     });
-    const { identifier } = schema.parse(req.body);
+    const { identifier, tenantCode } = schema.parse(req.body);
 
-    const userRes = await query(
-      `SELECT * FROM users
-       WHERE (LOWER(email) = LOWER($1) OR LOWER(employee_code) = LOWER($1) OR phone = $1)
-         AND is_active = true
-       LIMIT 1`,
-      [identifier.trim()]
-    );
-    const user = userRes.rows[0];
+    const user = await findLoginUser(identifier, tenantCode);
     if (!user) {
       throw new AppError(404, 'No active user found for this email or employee ID', 'USER_NOT_FOUND');
     }
 
     const result = await withTransaction(async (client) => {
-      const { settings } = await getActiveSettings(client);
+      const { settings } = await getActiveSettings(client, user.tenant_id || null);
       const otpCode = generateOtp(6);
       const expiresAt = new Date(Date.now() + settings.otpExpiryMinutes * 60 * 1000);
       const ch = await client.query(
@@ -247,6 +293,7 @@ router.post(
       );
       await createNotification(client, {
         userId: user.id,
+        tenantId: user.tenant_id || null,
         eventType: 'OTP',
         title: 'Portal Login OTP',
         titleHi: 'पोर्टल लॉगिन ओटीपी',
@@ -258,6 +305,7 @@ router.post(
         forceImmediate: true,
       });
       await writeAuditLog(client, {
+        tenantId: user.tenant_id || null,
         actorUserId: user.id,
         action: 'OTP_ISSUED',
         entityType: 'otp_challenges',
@@ -410,6 +458,7 @@ router.post(
     const schema = z.object({
       protocol: z.enum(['SSO_OIDC', 'SSO_SAML', 'PASSWORD_DEMO']).default('SSO_OIDC'),
       identifier: z.string().min(2),
+      tenantCode: z.string().optional(),
       password: z.string().optional(),
       skipMfaForDemo: z.boolean().optional(),
       deviceFingerprint: z.string().optional(),
@@ -419,14 +468,7 @@ router.post(
     });
     const body = schema.parse(req.body);
 
-    const userRes = await query(
-      `SELECT * FROM users
-       WHERE (LOWER(email) = LOWER($1) OR LOWER(employee_code) = LOWER($1) OR sso_subject = $1)
-         AND is_active = true
-       LIMIT 1`,
-      [body.identifier.trim()]
-    );
-    const user = userRes.rows[0];
+    const user = await findLoginUser(body.identifier, body.tenantCode);
     if (!user) {
       throw new AppError(401, 'SSO identity not mapped to an active portal user', 'SSO_USER_NOT_FOUND');
     }
@@ -459,14 +501,11 @@ router.post(
   asyncHandler(async (req, res) => {
     const nameId = req.body?.NameID || req.body?.email || req.body?.employeeCode;
     if (!nameId) throw new AppError(400, 'Missing SAML NameID assertion attribute', 'INVALID_SAML');
-    const userRes = await query(
-      'SELECT * FROM users WHERE (LOWER(email) = LOWER($1) OR sso_subject = $1) AND is_active = true',
-      [String(nameId).trim()]
-    );
-    if (!userRes.rows[0]) throw new AppError(401, 'Unknown SAML subject', 'SSO_USER_NOT_FOUND');
+    const user = await findLoginUser(nameId, req.body?.tenantCode);
+    if (!user) throw new AppError(401, 'Unknown SAML subject', 'SSO_USER_NOT_FOUND');
     const out = await withTransaction((client) =>
       issueSessionAndResponse(client, {
-        user: userRes.rows[0],
+        user,
         deviceFingerprint: req.body.deviceFingerprint,
         deviceName: 'Bank SAML SSO Browser',
         platform: 'WEB',
@@ -484,14 +523,11 @@ router.post(
   asyncHandler(async (req, res) => {
     const sub = req.body?.sub || req.body?.email;
     if (!sub) throw new AppError(400, 'Missing OIDC subject claim', 'INVALID_OIDC');
-    const userRes = await query(
-      'SELECT * FROM users WHERE (LOWER(email) = LOWER($1) OR sso_subject = $1) AND is_active = true',
-      [String(sub).trim()]
-    );
-    if (!userRes.rows[0]) throw new AppError(401, 'Unknown OIDC subject', 'SSO_USER_NOT_FOUND');
+    const user = await findLoginUser(sub, req.body?.tenantCode);
+    if (!user) throw new AppError(401, 'Unknown OIDC subject', 'SSO_USER_NOT_FOUND');
     const out = await withTransaction((client) =>
       issueSessionAndResponse(client, {
-        user: userRes.rows[0],
+        user,
         deviceFingerprint: req.body.deviceFingerprint,
         deviceName: 'Bank OIDC SSO Browser',
         platform: 'WEB',
@@ -535,6 +571,7 @@ router.get(
         : false;
     res.json({
       user: { ...req.auth.user, ...(prefRes.rows[0] || {}) },
+      activeTenant: req.auth.activeTenant,
       roles: req.auth.roles,
       activeRole: req.auth.activeRole,
       auditorBranchIds: req.auth.auditorBranchIds,
@@ -580,6 +617,7 @@ router.patch(
         ]
       );
       await writeAuditLog(client, {
+        tenantId: req.auth.userTenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'USER_PREFERENCES_UPDATED',
@@ -593,21 +631,27 @@ router.patch(
   })
 );
 
-// 6. Device management & revocation
+// 6. Device management & revocation (strictly tenant-isolated)
 router.get(
   '/devices',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const userId = req.auth.activeRole === 'SYSTEM_ADMIN' && req.query.userId
-      ? req.query.userId
-      : req.auth.user.id;
+    const canAdminView =
+      (req.auth.activeRole === 'SYSTEM_ADMIN' ||
+        (req.auth.activeRole === 'SUPER_ADMIN' && req.auth.tenantId)) &&
+      Boolean(req.auth.tenantId);
+
+    const targetUserId = canAdminView ? (req.query.userId ? String(req.query.userId) : null) : req.auth.user.id;
+    const tenantFilter = canAdminView ? req.auth.tenantId : null;
+
     const { rows } = await query(
       `SELECT d.*, u.employee_code, u.full_name
        FROM user_devices d
        JOIN users u ON u.id = d.user_id
        WHERE ($1::uuid IS NULL OR d.user_id = $1::uuid)
+         AND ($2::uuid IS NULL OR u.tenant_id = $2::uuid)
        ORDER BY d.last_seen_at DESC`,
-      [req.auth.activeRole === 'SYSTEM_ADMIN' && !req.query.userId ? null : userId]
+      [targetUserId, tenantFilter]
     );
     res.json({ devices: rows });
   })
@@ -619,10 +663,23 @@ router.post(
   asyncHandler(async (req, res) => {
     const { deviceId } = req.params;
     const out = await withTransaction(async (client) => {
-      const devRes = await client.query('SELECT * FROM user_devices WHERE id = $1', [deviceId]);
+      const devRes = await client.query(
+        `SELECT d.*, u.tenant_id AS owner_tenant_id
+         FROM user_devices d
+         JOIN users u ON u.id = d.user_id
+         WHERE d.id = $1`,
+        [deviceId]
+      );
       const dev = devRes.rows[0];
       if (!dev) throw new AppError(404, 'Device not found', 'NOT_FOUND');
-      if (dev.user_id !== req.auth.user.id && req.auth.activeRole !== 'SYSTEM_ADMIN') {
+
+      const canAdminRevoke =
+        (req.auth.activeRole === 'SYSTEM_ADMIN' ||
+          (req.auth.activeRole === 'SUPER_ADMIN' && req.auth.isSuperAdmin)) &&
+        req.auth.tenantId &&
+        dev.owner_tenant_id === req.auth.tenantId;
+
+      if (dev.user_id !== req.auth.user.id && !canAdminRevoke) {
         throw new AppError(403, 'Cannot revoke another user device', 'FORBIDDEN');
       }
       await client.query(
@@ -636,6 +693,7 @@ router.post(
         [deviceId]
       );
       await writeAuditLog(client, {
+        tenantId: dev.owner_tenant_id || req.auth.userTenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'DEVICE_REVOKED',
@@ -661,6 +719,7 @@ router.post(
         [req.auth.tokenJti]
       );
       await writeAuditLog(client, {
+        tenantId: req.auth.userTenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'LOGOUT',

@@ -28,13 +28,22 @@ export const DEFAULT_SYSTEM_SETTINGS = {
   integrityBlocksCapture: false,
 };
 
-export async function getActiveSettings(client = null) {
+export async function getActiveSettings(client = null, tenantId = null) {
+  if (!tenantId) {
+    return {
+      id: null,
+      versionNumber: 1,
+      settings: DEFAULT_SYSTEM_SETTINGS,
+      activatedAt: new Date().toISOString(),
+    };
+  }
   const exec = client ? client.query.bind(client) : query;
   const res = await exec(
     `SELECT id, version_number, settings, activated_at
      FROM system_settings_versions
-     WHERE status = 'ACTIVE'
-     LIMIT 1`
+     WHERE status = 'ACTIVE' AND tenant_id = $1::uuid
+     LIMIT 1`,
+    [tenantId]
   );
   if (res.rows.length === 0) {
     return {

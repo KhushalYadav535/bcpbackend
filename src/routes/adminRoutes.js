@@ -22,10 +22,12 @@ import { runComplianceHousekeeping } from '../services/jobsService.js';
 import { notifyRoleUsers } from '../services/notificationService.js';
 import { enforceIdempotency } from '../middleware/idempotency.js';
 import {
-  ALL_ROLES,
+  assertBranchInScope,
   buildBranchScopeClause,
   requireAuth,
   requireRoles,
+  requireTenantContext,
+  TENANT_ROLES,
 } from '../middleware/auth.js';
 
 const router = express.Router();
@@ -37,15 +39,61 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 
 router.get(
   '/regions',
   requireAuth,
-  asyncHandler(async (_req, res) => {
-    const { rows } = await query('SELECT * FROM regions ORDER BY code');
+  requireTenantContext,
+  asyncHandler(async (req, res) => {
+    const { rows } = await query(
+      'SELECT * FROM regions WHERE tenant_id = $1::uuid ORDER BY code',
+      [req.auth.tenantId]
+    );
     res.json({ regions: rows });
+  })
+);
+
+router.post(
+  '/regions',
+  requireAuth,
+  requireTenantContext,
+  requireRoles('SYSTEM_ADMIN', 'HO_SUPERVISOR'),
+  enforceIdempotency,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      code: z.string().min(2).max(32),
+      name: z.string().min(2).max(150),
+      nameHi: z.string().max(150).optional().default(''),
+      state: z.string().max(100).optional().default(''),
+    });
+    const body = schema.parse(req.body);
+
+    const out = await withTransaction(async (client) => {
+      const ins = await client.query(
+        `INSERT INTO regions (tenant_id, code, name, name_hi, state)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING *`,
+        [req.auth.tenantId, body.code.toUpperCase().trim(), body.name.trim(), body.nameHi.trim(), body.state.trim()]
+      );
+      const region = ins.rows[0];
+      await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
+        actorUserId: req.auth.user.id,
+        actorRole: req.auth.activeRole,
+        action: 'REGION_CREATED',
+        entityType: 'regions',
+        entityId: region.id,
+        regionId: region.id,
+        ipAddress: req.ip,
+        payload: { code: region.code, name: region.name },
+      });
+      return { region };
+    });
+
+    res.status(201).json(out);
   })
 );
 
 router.get(
   '/branches',
   requireAuth,
+  requireTenantContext,
   asyncHandler(async (req, res) => {
     const params = [];
     const scope = buildBranchScopeClause(req.auth, 'b', params);
@@ -64,6 +112,7 @@ router.get(
 router.post(
   '/branches',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN', 'HO_SUPERVISOR'),
   enforceIdempotency,
   asyncHandler(async (req, res) => {
@@ -84,12 +133,21 @@ router.post(
     const body = schema.parse(req.body);
 
     const out = await withTransaction(async (client) => {
+      const regCheck = await client.query(
+        'SELECT id, code FROM regions WHERE id = $1 AND tenant_id = $2::uuid',
+        [body.regionId, req.auth.tenantId]
+      );
+      if (!regCheck.rows[0]) {
+        throw new AppError(404, 'Region not found in active tenant', 'NOT_FOUND');
+      }
+
       const ins = await client.query(
         `INSERT INTO branches (
-          code, name, name_hi, region_id, address, city, state, pincode, latitude, longitude, category, attributes
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+          tenant_id, code, name, name_hi, region_id, address, city, state, pincode, latitude, longitude, category, attributes
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
         RETURNING *`,
         [
+          req.auth.tenantId,
           body.code.toUpperCase().trim(),
           body.name,
           body.nameHi,
@@ -105,14 +163,14 @@ router.post(
         ]
       );
       const branch = ins.rows[0];
-      const regRes = await client.query('SELECT code FROM regions WHERE id = $1', [branch.region_id]);
       const sync = await syncRegisterForBranch(client, {
-        branch: { ...branch, region_code: regRes.rows[0]?.code },
+        branch: { ...branch, region_code: regCheck.rows[0].code },
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
       });
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'BRANCH_CREATED',
@@ -135,6 +193,7 @@ router.post(
 router.post(
   '/branches/import.csv',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN'),
   upload.single('file'),
   asyncHandler(async (req, res) => {
@@ -153,11 +212,12 @@ router.post(
           if (!r.code || !r.name || !r.region_code) {
             throw new Error('Missing code, name, or region_code');
           }
-          const regRes = await client.query('SELECT id, code FROM regions WHERE code = $1', [
-            r.region_code.trim().toUpperCase(),
-          ]);
+          const regRes = await client.query(
+            'SELECT id, code FROM regions WHERE code = $1 AND tenant_id = $2::uuid',
+            [r.region_code.trim().toUpperCase(), req.auth.tenantId]
+          );
           const region = regRes.rows[0];
-          if (!region) throw new Error(`Unknown region_code: ${r.region_code}`);
+          if (!region) throw new Error(`Unknown region_code in tenant: ${r.region_code}`);
 
           const lat = Number(r.latitude);
           const lng = Number(r.longitude);
@@ -172,9 +232,9 @@ router.post(
 
           const up = await client.query(
             `INSERT INTO branches (
-              code, name, name_hi, region_id, address, city, state, pincode, latitude, longitude, category, attributes
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-            ON CONFLICT (code) DO UPDATE SET
+              tenant_id, code, name, name_hi, region_id, address, city, state, pincode, latitude, longitude, category, attributes
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            ON CONFLICT (tenant_id, code) DO UPDATE SET
               name = EXCLUDED.name,
               name_hi = EXCLUDED.name_hi,
               region_id = EXCLUDED.region_id,
@@ -189,6 +249,7 @@ router.post(
               updated_at = NOW()
             RETURNING *`,
             [
+              req.auth.tenantId,
               r.code.trim().toUpperCase(),
               r.name,
               r.name_hi || '',
@@ -217,6 +278,7 @@ router.post(
       }
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'BRANCHES_CSV_IMPORTED',
@@ -236,8 +298,9 @@ router.post(
 router.get(
   '/users',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN', 'HO_SUPERVISOR', 'HO_APPROVER', 'HO_VIEWER'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
     const { rows } = await query(
       `SELECT u.id, u.employee_code, u.full_name, u.full_name_hi, u.email, u.phone,
               u.is_active, u.preferred_language, u.daily_digest, u.last_login_at, u.created_at,
@@ -260,7 +323,9 @@ router.get(
                 WHERE ur.user_id = u.id
               ), '[]'::json) AS roles
        FROM users u
-       ORDER BY u.employee_code ASC`
+       WHERE u.tenant_id = $1::uuid
+       ORDER BY u.employee_code ASC`,
+      [req.auth.tenantId]
     );
     res.json({ users: rows });
   })
@@ -269,6 +334,7 @@ router.get(
 router.post(
   '/users',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN'),
   enforceIdempotency,
   asyncHandler(async (req, res) => {
@@ -282,7 +348,7 @@ router.post(
       roles: z
         .array(
           z.object({
-            role: z.enum(ALL_ROLES),
+            role: z.enum(TENANT_ROLES),
             scopeType: z.enum(['BANK', 'REGION', 'BRANCH']),
             scopeBranchId: z.string().uuid().optional().nullable(),
             scopeRegionId: z.string().uuid().optional().nullable(),
@@ -295,11 +361,29 @@ router.post(
     const body = schema.parse(req.body);
 
     const out = await withTransaction(async (client) => {
+      for (const r of body.roles) {
+        if (r.scopeType === 'BRANCH' && r.scopeBranchId) {
+          const bChk = await client.query(
+            'SELECT 1 FROM branches WHERE id = $1 AND tenant_id = $2::uuid',
+            [r.scopeBranchId, req.auth.tenantId]
+          );
+          if (!bChk.rows[0]) throw new AppError(400, 'Branch scope belongs to a different tenant', 'OUT_OF_SCOPE');
+        }
+        if (r.scopeType === 'REGION' && r.scopeRegionId) {
+          const rChk = await client.query(
+            'SELECT 1 FROM regions WHERE id = $1 AND tenant_id = $2::uuid',
+            [r.scopeRegionId, req.auth.tenantId]
+          );
+          if (!rChk.rows[0]) throw new AppError(400, 'Region scope belongs to a different tenant', 'OUT_OF_SCOPE');
+        }
+      }
+
       const uIns = await client.query(
-        `INSERT INTO users (employee_code, full_name, full_name_hi, email, phone, sso_subject, preferred_language)
-         VALUES ($1,$2,$3,$4,$5,$4,$6)
+        `INSERT INTO users (tenant_id, is_super_admin, employee_code, full_name, full_name_hi, email, phone, sso_subject, preferred_language)
+         VALUES ($1,false,$2,$3,$4,$5,$6,$5,$7)
          RETURNING *`,
         [
+          req.auth.tenantId,
           body.employeeCode.toUpperCase().trim(),
           body.fullName,
           body.fullNameHi,
@@ -329,6 +413,7 @@ router.post(
       }
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'USER_CREATED',
@@ -348,6 +433,7 @@ router.post(
 router.patch(
   '/users/:id/status',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN'),
   asyncHandler(async (req, res) => {
     const schema = z.object({ isActive: z.boolean() });
@@ -355,10 +441,10 @@ router.patch(
 
     const out = await withTransaction(async (client) => {
       const upd = await client.query(
-        'UPDATE users SET is_active = $2, updated_at = NOW() WHERE id = $1 RETURNING *',
-        [req.params.id, isActive]
+        'UPDATE users SET is_active = $2, updated_at = NOW() WHERE id = $1 AND tenant_id = $3::uuid RETURNING *',
+        [req.params.id, isActive, req.auth.tenantId]
       );
-      if (!upd.rows[0]) throw new AppError(404, 'User not found', 'NOT_FOUND');
+      if (!upd.rows[0]) throw new AppError(404, 'User not found in tenant', 'NOT_FOUND');
 
       let revokedSessions = 0;
       if (!isActive) {
@@ -373,6 +459,7 @@ router.patch(
       }
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: isActive ? 'USER_ENABLED' : 'USER_DISABLED',
@@ -392,13 +479,14 @@ router.patch(
 router.put(
   '/users/:id/roles',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN'),
   asyncHandler(async (req, res) => {
     const schema = z.object({
       roles: z
         .array(
           z.object({
-            role: z.enum(ALL_ROLES),
+            role: z.enum(TENANT_ROLES),
             scopeType: z.enum(['BANK', 'REGION', 'BRANCH']),
             scopeBranchId: z.string().uuid().optional().nullable(),
             scopeRegionId: z.string().uuid().optional().nullable(),
@@ -411,8 +499,28 @@ router.put(
     const { roles } = schema.parse(req.body);
 
     const out = await withTransaction(async (client) => {
-      const uRes = await client.query('SELECT id FROM users WHERE id = $1', [req.params.id]);
-      if (!uRes.rows[0]) throw new AppError(404, 'User not found', 'NOT_FOUND');
+      const uRes = await client.query(
+        'SELECT id FROM users WHERE id = $1 AND tenant_id = $2::uuid',
+        [req.params.id, req.auth.tenantId]
+      );
+      if (!uRes.rows[0]) throw new AppError(404, 'User not found in tenant', 'NOT_FOUND');
+
+      for (const r of roles) {
+        if (r.scopeType === 'BRANCH' && r.scopeBranchId) {
+          const bChk = await client.query(
+            'SELECT 1 FROM branches WHERE id = $1 AND tenant_id = $2::uuid',
+            [r.scopeBranchId, req.auth.tenantId]
+          );
+          if (!bChk.rows[0]) throw new AppError(400, 'Branch scope belongs to a different tenant', 'OUT_OF_SCOPE');
+        }
+        if (r.scopeType === 'REGION' && r.scopeRegionId) {
+          const rChk = await client.query(
+            'SELECT 1 FROM regions WHERE id = $1 AND tenant_id = $2::uuid',
+            [r.scopeRegionId, req.auth.tenantId]
+          );
+          if (!rChk.rows[0]) throw new AppError(400, 'Region scope belongs to a different tenant', 'OUT_OF_SCOPE');
+        }
+      }
 
       await client.query('DELETE FROM user_roles WHERE user_id = $1', [req.params.id]);
       for (const r of roles) {
@@ -442,6 +550,7 @@ router.put(
       );
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'USER_ROLES_UPDATED',
@@ -461,6 +570,7 @@ router.put(
 router.post(
   '/users/import.csv',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN'),
   upload.single('file'),
   asyncHandler(async (req, res) => {
@@ -479,7 +589,7 @@ router.post(
             throw new Error('Missing required fields (employee_code, full_name, email, role, scope_type)');
           }
           const role = r.role.trim().toUpperCase();
-          if (!ALL_ROLES.includes(role)) throw new Error(`Invalid role: ${role}`);
+          if (!TENANT_ROLES.includes(role)) throw new Error(`Invalid tenant role: ${role}`);
           const scopeType = r.scope_type.trim().toUpperCase();
           if (!['BANK', 'REGION', 'BRANCH'].includes(scopeType)) {
             throw new Error(`Invalid scope_type: ${scopeType}`);
@@ -488,29 +598,32 @@ router.post(
           let scopeBranchId = null;
           let scopeRegionId = null;
           if (scopeType === 'BRANCH') {
-            const bRes = await client.query('SELECT id FROM branches WHERE code = $1', [
-              String(r.scope_code || '').trim().toUpperCase(),
-            ]);
+            const bRes = await client.query(
+              'SELECT id FROM branches WHERE code = $1 AND tenant_id = $2::uuid',
+              [String(r.scope_code || '').trim().toUpperCase(), req.auth.tenantId]
+            );
             if (!bRes.rows[0]) throw new Error(`Unknown branch scope_code: ${r.scope_code}`);
             scopeBranchId = bRes.rows[0].id;
           } else if (scopeType === 'REGION') {
-            const regRes = await client.query('SELECT id FROM regions WHERE code = $1', [
-              String(r.scope_code || '').trim().toUpperCase(),
-            ]);
+            const regRes = await client.query(
+              'SELECT id FROM regions WHERE code = $1 AND tenant_id = $2::uuid',
+              [String(r.scope_code || '').trim().toUpperCase(), req.auth.tenantId]
+            );
             if (!regRes.rows[0]) throw new Error(`Unknown region scope_code: ${r.scope_code}`);
             scopeRegionId = regRes.rows[0].id;
           }
 
           const uUp = await client.query(
-            `INSERT INTO users (employee_code, full_name, full_name_hi, email, phone, sso_subject)
-             VALUES ($1,$2,$3,$4,$5,$4)
-             ON CONFLICT (employee_code) DO UPDATE SET
+            `INSERT INTO users (tenant_id, is_super_admin, employee_code, full_name, full_name_hi, email, phone, sso_subject)
+             VALUES ($1,false,$2,$3,$4,$5,$6,$5)
+             ON CONFLICT (tenant_id, employee_code) WHERE tenant_id IS NOT NULL DO UPDATE SET
                full_name = EXCLUDED.full_name,
                email = EXCLUDED.email,
                phone = EXCLUDED.phone,
                updated_at = NOW()
              RETURNING id, employee_code`,
             [
+              req.auth.tenantId,
               r.employee_code.trim().toUpperCase(),
               r.full_name.trim(),
               r.full_name_hi || '',
@@ -549,6 +662,7 @@ router.post(
 
     await withTransaction((client) =>
       writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'USERS_CSV_BULK_UPLOAD',
@@ -576,14 +690,17 @@ router.post(
 router.get(
   '/settings',
   requireAuth,
-  asyncHandler(async (_req, res) => {
+  requireTenantContext,
+  asyncHandler(async (req, res) => {
     const { rows } = await query(
       `SELECT sv.*, u1.full_name AS created_by_name, u2.full_name AS submitted_by_name, u3.full_name AS reviewed_by_name
        FROM system_settings_versions sv
        LEFT JOIN users u1 ON u1.id = sv.created_by
        LEFT JOIN users u2 ON u2.id = sv.submitted_by
        LEFT JOIN users u3 ON u3.id = sv.reviewed_by
-       ORDER BY sv.version_number DESC`
+       WHERE sv.tenant_id = $1::uuid
+       ORDER BY sv.version_number DESC`,
+      [req.auth.tenantId]
     );
     const active = rows.find((r) => r.status === 'ACTIVE') || rows[0] || null;
     res.json({ active, versions: rows });
@@ -593,6 +710,7 @@ router.get(
 router.post(
   '/settings/draft',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN', 'HO_SUPERVISOR'),
   enforceIdempotency,
   asyncHandler(async (req, res) => {
@@ -605,17 +723,19 @@ router.post(
 
     const out = await withTransaction(async (client) => {
       const maxRes = await client.query(
-        'SELECT COALESCE(MAX(version_number), 0)::int AS max_ver FROM system_settings_versions'
+        'SELECT COALESCE(MAX(version_number), 0)::int AS max_ver FROM system_settings_versions WHERE tenant_id = $1::uuid',
+        [req.auth.tenantId]
       );
       const nextVer = maxRes.rows[0].max_ver + 1;
       const status = body.submitForApproval ? 'PENDING_APPROVAL' : 'DRAFT';
 
       const ins = await client.query(
         `INSERT INTO system_settings_versions (
-          version_number, status, settings, change_summary, created_by, submitted_by
-        ) VALUES ($1,$2,$3,$4,$5,$6)
+          tenant_id, version_number, status, settings, change_summary, created_by, submitted_by
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7)
         RETURNING *`,
         [
+          req.auth.tenantId,
           nextVer,
           status,
           JSON.stringify(body.settings),
@@ -627,6 +747,7 @@ router.post(
 
       if (body.submitForApproval) {
         await notifyRoleUsers(client, {
+          tenantId: req.auth.tenantId,
           roles: ['HO_APPROVER'],
           excludeUserId: req.auth.user.id,
           eventType: 'SETTINGS_PENDING_APPROVAL',
@@ -639,6 +760,7 @@ router.post(
       }
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'SETTINGS_VERSION_CREATED',
@@ -658,6 +780,7 @@ router.post(
 router.post(
   '/settings/:versionId/decide',
   requireAuth,
+  requireTenantContext,
   requireRoles('HO_APPROVER', 'SYSTEM_ADMIN'),
   enforceIdempotency,
   asyncHandler(async (req, res) => {
@@ -669,8 +792,8 @@ router.post(
 
     const out = await withTransaction(async (client) => {
       const svRes = await client.query(
-        'SELECT * FROM system_settings_versions WHERE id = $1 FOR UPDATE',
-        [req.params.versionId]
+        'SELECT * FROM system_settings_versions WHERE id = $1 AND tenant_id = $2::uuid FOR UPDATE',
+        [req.params.versionId, req.auth.tenantId]
       );
       const sv = svRes.rows[0];
       if (!sv) throw new AppError(404, 'Settings version not found', 'NOT_FOUND');
@@ -693,6 +816,7 @@ router.post(
           [sv.id, req.auth.user.id, comment]
         );
         await writeAuditLog(client, {
+          tenantId: req.auth.tenantId,
           actorUserId: req.auth.user.id,
           actorRole: req.auth.activeRole,
           action: 'SETTINGS_REJECTED',
@@ -705,7 +829,8 @@ router.post(
       }
 
       await client.query(
-        "UPDATE system_settings_versions SET status = 'SUPERSEDED' WHERE status = 'ACTIVE'"
+        "UPDATE system_settings_versions SET status = 'SUPERSEDED' WHERE tenant_id = $1::uuid AND status = 'ACTIVE'",
+        [req.auth.tenantId]
       );
       const act = await client.query(
         `UPDATE system_settings_versions
@@ -715,6 +840,7 @@ router.post(
       );
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'SETTINGS_APPROVED',
@@ -792,19 +918,25 @@ router.post(
 router.get(
   '/reports',
   requireAuth,
+  requireTenantContext,
   asyncHandler(async (req, res) => {
     const jobsRes = await query(
       `SELECT rj.*, u.full_name AS requested_by_name
        FROM report_jobs rj
        LEFT JOIN users u ON u.id = rj.requested_by
-       WHERE ($1::boolean = true OR rj.requested_by = $2)
+       WHERE rj.tenant_id = $3::uuid
+         AND ($1::boolean = true OR rj.requested_by = $2)
        ORDER BY rj.created_at DESC LIMIT 60`,
       [
-        ['HO_SUPERVISOR', 'HO_VIEWER', 'HO_APPROVER', 'SYSTEM_ADMIN'].includes(req.auth.activeRole),
+        ['HO_SUPERVISOR', 'HO_VIEWER', 'HO_APPROVER', 'SYSTEM_ADMIN', 'SUPER_ADMIN'].includes(req.auth.activeRole),
         req.auth.user.id,
+        req.auth.tenantId,
       ]
     );
-    const schedRes = await query('SELECT * FROM report_schedules ORDER BY created_at DESC');
+    const schedRes = await query(
+      'SELECT * FROM report_schedules WHERE tenant_id = $1::uuid ORDER BY created_at DESC',
+      [req.auth.tenantId]
+    );
     res.json({ jobs: jobsRes.rows, schedules: schedRes.rows });
   })
 );
@@ -812,6 +944,7 @@ router.get(
 router.post(
   '/reports',
   requireAuth,
+  requireTenantContext,
   enforceIdempotency,
   asyncHandler(async (req, res) => {
     const schema = z.object({
@@ -822,13 +955,18 @@ router.post(
     });
     const body = schema.parse(req.body);
 
+    if (body.params?.branchId) {
+      await assertBranchInScope(req.auth, String(body.params.branchId));
+    }
+
     const ins = await withTransaction(async (client) => {
       const r = await client.query(
-        `INSERT INTO report_jobs (report_type, format, params, requested_by, status)
-         VALUES ($1,$2,$3,$4,'QUEUED') RETURNING *`,
-        [body.reportType, body.format, JSON.stringify(body.params), req.auth.user.id]
+        `INSERT INTO report_jobs (tenant_id, report_type, format, params, requested_by, status)
+         VALUES ($1,$2,$3,$4,$5,'QUEUED') RETURNING *`,
+        [req.auth.tenantId, body.reportType, body.format, JSON.stringify(body.params), req.auth.user.id]
       );
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'REPORT_QUEUED',
@@ -865,6 +1003,7 @@ router.get(
 
     await withTransaction((client) =>
       writeAuditLog(client, {
+        tenantId: job.tenant_id,
         actorUserId: job.requested_by,
         action: 'REPORT_DOWNLOADED',
         entityType: 'report_jobs',
@@ -887,6 +1026,7 @@ router.get(
 router.post(
   '/reports/schedules',
   requireAuth,
+  requireTenantContext,
   requireRoles('HO_SUPERVISOR', 'HO_VIEWER', 'SYSTEM_ADMIN'),
   enforceIdempotency,
   asyncHandler(async (req, res) => {
@@ -900,9 +1040,10 @@ router.post(
     });
     const body = schema.parse(req.body);
     const ins = await query(
-      `INSERT INTO report_schedules (name, report_type, format, frequency, recipient_emails, params, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      `INSERT INTO report_schedules (tenant_id, name, report_type, format, frequency, recipient_emails, params, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
       [
+        req.auth.tenantId,
         body.name,
         body.reportType,
         body.format,
@@ -922,14 +1063,17 @@ router.post(
 router.get(
   '/exit-exports',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN', 'HO_SUPERVISOR', 'HO_APPROVER'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
     const { rows } = await query(
       `SELECT ee.*, u1.full_name AS requested_by_name, u2.full_name AS approved_by_name
        FROM exit_exports ee
        JOIN users u1 ON u1.id = ee.requested_by
        LEFT JOIN users u2 ON u2.id = ee.approved_by
-       ORDER BY ee.created_at DESC`
+       WHERE ee.tenant_id = $1::uuid
+       ORDER BY ee.created_at DESC`,
+      [req.auth.tenantId]
     );
     res.json({ exitExports: rows });
   })
@@ -938,6 +1082,7 @@ router.get(
 router.post(
   '/exit-exports',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN', 'HO_SUPERVISOR'),
   enforceIdempotency,
   asyncHandler(async (req, res) => {
@@ -946,11 +1091,12 @@ router.post(
 
     const out = await withTransaction(async (client) => {
       const ins = await client.query(
-        `INSERT INTO exit_exports (requested_by, status, reason)
-         VALUES ($1, 'PENDING_APPROVAL', $2) RETURNING *`,
-        [req.auth.user.id, reason]
+        `INSERT INTO exit_exports (tenant_id, requested_by, status, reason)
+         VALUES ($1, $2, 'PENDING_APPROVAL', $3) RETURNING *`,
+        [req.auth.tenantId, req.auth.user.id, reason]
       );
       await notifyRoleUsers(client, {
+        tenantId: req.auth.tenantId,
         roles: ['HO_APPROVER'],
         excludeUserId: req.auth.user.id,
         eventType: 'EXIT_EXPORT_PENDING',
@@ -961,6 +1107,7 @@ router.post(
         severity: 'URGENT',
       });
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'EXIT_EXPORT_REQUESTED',
@@ -979,6 +1126,7 @@ router.post(
 router.post(
   '/exit-exports/:id/approve',
   requireAuth,
+  requireTenantContext,
   requireRoles('HO_APPROVER', 'SYSTEM_ADMIN'),
   enforceIdempotency,
   asyncHandler(async (req, res) => {
@@ -989,9 +1137,10 @@ router.post(
     const { decision, comment } = schema.parse(req.body);
 
     const out = await withTransaction(async (client) => {
-      const eeRes = await client.query('SELECT * FROM exit_exports WHERE id = $1 FOR UPDATE', [
-        req.params.id,
-      ]);
+      const eeRes = await client.query(
+        'SELECT * FROM exit_exports WHERE id = $1 AND tenant_id = $2::uuid FOR UPDATE',
+        [req.params.id, req.auth.tenantId]
+      );
       const ee = eeRes.rows[0];
       if (!ee) throw new AppError(404, 'Exit export request not found', 'NOT_FOUND');
       if (ee.status !== 'PENDING_APPROVAL') {
@@ -1015,22 +1164,42 @@ router.post(
         return { exitExport: rej.rows[0] };
       }
 
-      // Build complete exit bundle sequentially on transaction client
-      const regions = await client.query('SELECT * FROM regions ORDER BY code');
-      const branches = await client.query('SELECT * FROM branches ORDER BY code');
-      const parameters = await client.query('SELECT * FROM parameters ORDER BY code');
-      const parameterVersions = await client.query('SELECT * FROM parameter_versions ORDER BY created_at');
-      const records = await client.query('SELECT * FROM compliance_records ORDER BY record_code');
-      const versions = await client.query('SELECT * FROM record_versions ORDER BY submitted_at');
-      const decisions = await client.query('SELECT * FROM record_decisions ORDER BY decided_at');
-      const evidence = await client.query(
-        'SELECT id, branch_id, record_id, record_version_id, file_name, mime_type, file_size, storage_path, sha256_hash, perceptual_hash, evidence_status, storage_tier, created_at FROM evidence_files ORDER BY created_at'
+      // Build complete tenant-isolated exit bundle sequentially on transaction client
+      const tid = ee.tenant_id;
+      const regions = await client.query('SELECT * FROM regions WHERE tenant_id = $1::uuid ORDER BY code', [tid]);
+      const branches = await client.query('SELECT * FROM branches WHERE tenant_id = $1::uuid ORDER BY code', [tid]);
+      const parameters = await client.query('SELECT * FROM parameters WHERE tenant_id = $1::uuid ORDER BY code', [tid]);
+      const parameterVersions = await client.query(
+        'SELECT * FROM parameter_versions WHERE tenant_id = $1::uuid ORDER BY created_at',
+        [tid]
       );
-      const auditLogs = await client.query('SELECT * FROM audit_logs ORDER BY id ASC');
-      const anchors = await client.query('SELECT * FROM audit_daily_anchors ORDER BY anchor_date ASC');
+      const records = await client.query(
+        'SELECT * FROM compliance_records WHERE tenant_id = $1::uuid ORDER BY record_code',
+        [tid]
+      );
+      const versions = await client.query(
+        'SELECT * FROM record_versions WHERE tenant_id = $1::uuid ORDER BY submitted_at',
+        [tid]
+      );
+      const decisions = await client.query(
+        'SELECT * FROM record_decisions WHERE tenant_id = $1::uuid ORDER BY decided_at',
+        [tid]
+      );
+      const evidence = await client.query(
+        `SELECT id, branch_id, record_id, record_version_id, file_name, mime_type, file_size, storage_path,
+                sha256_hash, perceptual_hash, evidence_status, storage_tier, created_at
+         FROM evidence_files WHERE tenant_id = $1::uuid ORDER BY created_at`,
+        [tid]
+      );
+      const auditLogs = await client.query('SELECT * FROM audit_logs WHERE tenant_id = $1::uuid ORDER BY id ASC', [tid]);
+      const anchors = await client.query(
+        'SELECT * FROM audit_daily_anchors WHERE tenant_id = $1::uuid ORDER BY anchor_date ASC',
+        [tid]
+      );
 
       const bundle = {
         exportedAt: new Date().toISOString(),
+        tenantId: tid,
         exitExportId: ee.id,
         requestedBy: ee.requested_by,
         approvedBy: req.auth.user.id,
@@ -1074,6 +1243,7 @@ router.post(
       );
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'EXIT_EXPORT_APPROVED',
@@ -1114,10 +1284,11 @@ router.get(
 router.get(
   '/audit/logs',
   requireAuth,
+  requireTenantContext,
   requireRoles('HO_SUPERVISOR', 'HO_APPROVER', 'HO_VIEWER', 'SYSTEM_ADMIN'),
   asyncHandler(async (req, res) => {
-    const conds = ['1=1'];
-    const params = [];
+    const params = [req.auth.tenantId];
+    const conds = ['al.tenant_id = $1::uuid'];
     if (req.query.action) {
       params.push(`%${req.query.action}%`);
       conds.push(`al.action ILIKE $${params.length}`);
@@ -1164,9 +1335,10 @@ router.get(
 router.get(
   '/audit/verify',
   requireAuth,
+  requireTenantContext,
   requireRoles('HO_SUPERVISOR', 'HO_APPROVER', 'HO_VIEWER', 'SYSTEM_ADMIN'),
-  asyncHandler(async (_req, res) => {
-    const result = await verifyAuditChain();
+  asyncHandler(async (req, res) => {
+    const result = await verifyAuditChain(req.auth.tenantId);
     res.json(result);
   })
 );
@@ -1174,9 +1346,10 @@ router.get(
 router.post(
   '/audit/anchor',
   requireAuth,
+  requireTenantContext,
   requireRoles('HO_SUPERVISOR', 'SYSTEM_ADMIN'),
   asyncHandler(async (req, res) => {
-    const anchor = await createOrUpdateDailyAnchor(req.body?.date);
+    const anchor = await createOrUpdateDailyAnchor(req.body?.date, req.auth.tenantId);
     res.json({ anchor });
   })
 );
@@ -1184,9 +1357,13 @@ router.post(
 router.get(
   '/audit/export.csv',
   requireAuth,
+  requireTenantContext,
   requireRoles('HO_SUPERVISOR', 'HO_APPROVER', 'HO_VIEWER', 'SYSTEM_ADMIN'),
-  asyncHandler(async (_req, res) => {
-    const { rows } = await query('SELECT * FROM audit_logs ORDER BY id ASC LIMIT 5000');
+  asyncHandler(async (req, res) => {
+    const { rows } = await query(
+      'SELECT * FROM audit_logs WHERE tenant_id = $1::uuid ORDER BY id ASC LIMIT 5000',
+      [req.auth.tenantId]
+    );
     const csv = stringify(
       rows.map((r) => ({
         id: r.id,
@@ -1205,6 +1382,7 @@ router.get(
     );
     await withTransaction((client) =>
       writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'AUDIT_EXPORTED_CSV',
@@ -1221,12 +1399,17 @@ router.get(
 router.get(
   '/audit/export.syslog',
   requireAuth,
+  requireTenantContext,
   requireRoles('HO_SUPERVISOR', 'HO_APPROVER', 'HO_VIEWER', 'SYSTEM_ADMIN'),
-  asyncHandler(async (_req, res) => {
-    const { rows } = await query('SELECT * FROM audit_logs ORDER BY id ASC LIMIT 5000');
+  asyncHandler(async (req, res) => {
+    const { rows } = await query(
+      'SELECT * FROM audit_logs WHERE tenant_id = $1::uuid ORDER BY id ASC LIMIT 5000',
+      [req.auth.tenantId]
+    );
     const lines = rows.map(formatSyslogRFC5424).join('\n');
     await withTransaction((client) =>
       writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'AUDIT_EXPORTED_SYSLOG',
@@ -1243,9 +1426,10 @@ router.get(
 router.post(
   '/jobs/run',
   requireAuth,
+  requireTenantContext,
   requireRoles('SYSTEM_ADMIN', 'HO_SUPERVISOR'),
-  asyncHandler(async (_req, res) => {
-    const summary = await runComplianceHousekeeping();
+  asyncHandler(async (req, res) => {
+    const summary = await runComplianceHousekeeping(req.auth.tenantId);
     res.json({ summary });
   })
 );

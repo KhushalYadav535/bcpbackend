@@ -14,9 +14,11 @@ import {
   buildBranchScopeClause,
   requireAuth,
   requireRoles,
+  requireTenantContext,
 } from '../middleware/auth.js';
 
 const router = express.Router();
+router.use(requireAuth, requireTenantContext);
 
 // 1. Auditor Coverage & Assignments Matrix
 router.get(
@@ -71,9 +73,11 @@ router.get(
       `SELECT DISTINCT u.id, u.employee_code, u.full_name, u.email, ur.valid_from, ur.valid_to
        FROM users u
        JOIN user_roles ur ON ur.user_id = u.id
-       WHERE ur.role = 'AUDITOR' AND ur.is_active = true AND u.is_active = true
+       WHERE u.tenant_id = $1::uuid
+         AND ur.role = 'AUDITOR' AND ur.is_active = true AND u.is_active = true
          AND ur.valid_from <= CURRENT_DATE AND (ur.valid_to IS NULL OR ur.valid_to >= CURRENT_DATE)
-       ORDER BY u.full_name`
+       ORDER BY u.full_name`,
+      [req.auth.tenantId]
     );
 
     res.json({ coverage, auditors: auditorsRes.rows });
@@ -97,17 +101,20 @@ router.post(
 
     const out = await withTransaction(async (client) => {
       const roleCheck = await client.query(
-        `SELECT 1 FROM user_roles
-         WHERE user_id = $1 AND role = 'AUDITOR' AND is_active = true
-           AND valid_from <= CURRENT_DATE AND (valid_to IS NULL OR valid_to >= CURRENT_DATE)`,
-        [body.auditorUserId]
+        `SELECT 1 FROM user_roles ur
+         JOIN users u ON u.id = ur.user_id
+         WHERE ur.user_id = $1 AND u.tenant_id = $2::uuid
+           AND ur.role = 'AUDITOR' AND ur.is_active = true AND u.is_active = true
+           AND ur.valid_from <= CURRENT_DATE AND (ur.valid_to IS NULL OR ur.valid_to >= CURRENT_DATE)`,
+        [body.auditorUserId, req.auth.tenantId]
       );
       if (roleCheck.rows.length === 0) {
-        throw new AppError(400, 'Selected user does not hold an active AUDITOR role', 'NOT_AUDITOR');
+        throw new AppError(400, 'Selected user does not hold an active AUDITOR role in this tenant', 'NOT_AUDITOR');
       }
 
       const assigned = [];
       for (const branchId of body.branchIds) {
+        await assertBranchInScope(req.auth, branchId, client);
         const openVisit = await client.query(
           "SELECT id FROM auditor_visits WHERE branch_id = $1 AND status = 'IN_PROGRESS' LIMIT 1",
           [branchId]
@@ -125,14 +132,15 @@ router.post(
           [branchId]
         );
         const ins = await client.query(
-          `INSERT INTO auditor_assignments (branch_id, auditor_user_id, valid_from, valid_to, is_active, assigned_by)
-           VALUES ($1,$2,$3::date,$4::date,true,$5)
+          `INSERT INTO auditor_assignments (tenant_id, branch_id, auditor_user_id, valid_from, valid_to, is_active, assigned_by)
+           VALUES ($1,$2,$3,$4::date,$5::date,true,$6)
            RETURNING *`,
-          [branchId, body.auditorUserId, body.validFrom, body.validTo, req.auth.user.id]
+          [req.auth.tenantId, branchId, body.auditorUserId, body.validFrom, body.validTo, req.auth.user.id]
         );
         assigned.push(ins.rows[0]);
 
         await writeAuditLog(client, {
+          tenantId: req.auth.tenantId,
           actorUserId: req.auth.user.id,
           actorRole: req.auth.activeRole,
           action: 'AUDITOR_ASSIGNED',
@@ -146,6 +154,7 @@ router.post(
 
       await createNotification(client, {
         userId: body.auditorUserId,
+        tenantId: req.auth.tenantId,
         eventType: 'AUDITOR_ASSIGNED',
         title: `Assigned to ${body.branchIds.length} Branch(es) for Audit`,
         titleHi: `ऑडिट के लिए ${body.branchIds.length} शाखा(ओं) का असाइनमेंट`,
@@ -205,6 +214,7 @@ router.get(
 
     await withTransaction((client) =>
       writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'OFFLINE_VISIT_PACK_DOWNLOADED',
@@ -245,7 +255,7 @@ router.post(
       const branch = branchRes.rows[0];
       if (!branch) throw new AppError(404, 'Branch not found', 'NOT_FOUND');
 
-      const { settings } = await getActiveSettings(client);
+      const { settings } = await getActiveSettings(client, branch.tenant_id);
       const distanceM = haversineDistanceMeters(
         latitude,
         longitude,
@@ -277,19 +287,20 @@ router.post(
         [branchId, req.auth.user.id]
       );
       const assignment = assignRes.rows[0];
-      if (!assignment && req.auth.activeRole !== 'SYSTEM_ADMIN') {
+      if (!assignment && !['SYSTEM_ADMIN', 'SUPER_ADMIN'].includes(req.auth.activeRole)) {
         throw new AppError(403, 'No valid active auditor assignment for this branch', 'ASSIGNMENT_EXPIRED');
       }
 
       const visitIns = await client.query(
         `INSERT INTO auditor_visits (
-          branch_id, auditor_user_id, assignment_id, status, start_latitude, start_longitude, start_distance_m
-        ) VALUES ($1,$2,$3,'IN_PROGRESS',$4,$5,$6)
+          tenant_id, branch_id, auditor_user_id, assignment_id, status, start_latitude, start_longitude, start_distance_m
+        ) VALUES ($1,$2,$3,$4,'IN_PROGRESS',$5,$6,$7)
         RETURNING *`,
-        [branchId, req.auth.user.id, assignment?.id || null, latitude, longitude, distanceM]
+        [branch.tenant_id, branchId, req.auth.user.id, assignment?.id || null, latitude, longitude, distanceM]
       );
 
       await writeAuditLog(client, {
+        tenantId: branch.tenant_id,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'AUDITOR_VISIT_STARTED',
@@ -314,14 +325,17 @@ router.post(
   requireAuth,
   requireRoles('AUDITOR', 'SYSTEM_ADMIN'),
   asyncHandler(async (req, res) => {
-    const visitRes = await query('SELECT * FROM auditor_visits WHERE id = $1', [req.params.visitId]);
+    const visitRes = await query(
+      'SELECT * FROM auditor_visits WHERE id = $1 AND tenant_id = $2::uuid',
+      [req.params.visitId, req.auth.tenantId]
+    );
     const visit = visitRes.rows[0];
     if (!visit || visit.status !== 'IN_PROGRESS') {
       throw new AppError(404, 'Open audit visit not found', 'NOT_FOUND');
     }
 
     const out = await withTransaction(async (client) => {
-      const { settings } = await getActiveSettings(client);
+      const { settings } = await getActiveSettings(client, visit.tenant_id);
       const otpCode = generateOtp(6);
       const expiresAt = new Date(Date.now() + settings.otpExpiryMinutes * 60 * 1000);
       const ch = await client.query(
@@ -333,6 +347,7 @@ router.post(
 
       await createNotification(client, {
         userId: req.auth.user.id,
+        tenantId: visit.tenant_id,
         eventType: 'OTP',
         title: 'Audit Visit Close OTP',
         titleHi: 'ऑडिट विजिट क्लोज़ ओटीपी',
@@ -373,8 +388,8 @@ router.post(
         `SELECT av.*, b.region_id, b.code AS branch_code
          FROM auditor_visits av
          JOIN branches b ON b.id = av.branch_id
-         WHERE av.id = $1 FOR UPDATE`,
-        [req.params.visitId]
+         WHERE av.id = $1 AND av.tenant_id = $2::uuid FOR UPDATE`,
+        [req.params.visitId, req.auth.tenantId]
       );
       const visit = visitRes.rows[0];
       if (!visit || visit.status !== 'IN_PROGRESS') {
@@ -407,6 +422,7 @@ router.post(
       );
 
       await notifyRoleUsers(client, {
+        tenantId: visit.tenant_id,
         roles: ['HO_SUPERVISOR', 'RO_CHECKER', 'BRANCH_USER'],
         branchId: visit.branch_id,
         regionId: visit.region_id,
@@ -421,6 +437,7 @@ router.post(
       });
 
       await writeAuditLog(client, {
+        tenantId: visit.tenant_id,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'AUDITOR_VISIT_CLOSED',
@@ -526,8 +543,8 @@ router.post(
         `SELECT av.*, b.region_id, b.code AS branch_code
          FROM auditor_visits av
          JOIN branches b ON b.id = av.branch_id
-         WHERE av.id = $1`,
-        [body.visitId]
+         WHERE av.id = $1 AND av.tenant_id = $2::uuid`,
+        [body.visitId, req.auth.tenantId]
       );
       const visit = visitRes.rows[0];
       if (!visit) throw new AppError(404, 'Audit visit not found', 'NOT_FOUND');
@@ -537,10 +554,11 @@ router.post(
 
       const ins = await client.query(
         `INSERT INTO auditor_observations (
-          visit_id, branch_id, record_id, auditor_user_id, severity, title, description, evidence_ids
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+          tenant_id, visit_id, branch_id, record_id, auditor_user_id, severity, title, description, evidence_ids
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
         RETURNING *`,
         [
+          visit.tenant_id,
           visit.id,
           visit.branch_id,
           body.recordId || null,
@@ -555,13 +573,14 @@ router.post(
 
       if (body.evidenceIds.length > 0) {
         await client.query(
-          'UPDATE evidence_files SET auditor_observation_id = $1 WHERE id = ANY($2::uuid[])',
-          [obs.id, body.evidenceIds]
+          'UPDATE evidence_files SET auditor_observation_id = $1 WHERE id = ANY($2::uuid[]) AND tenant_id = $3::uuid',
+          [obs.id, body.evidenceIds, visit.tenant_id]
         );
       }
 
       if (body.severity === 'SERIOUS') {
         await notifyRoleUsers(client, {
+          tenantId: visit.tenant_id,
           roles: ['HO_SUPERVISOR', 'RO_CHECKER'],
           regionId: visit.region_id,
           eventType: 'SERIOUS_OBSERVATION',
@@ -576,6 +595,7 @@ router.post(
       }
 
       await writeAuditLog(client, {
+        tenantId: visit.tenant_id,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'AUDITOR_OBSERVATION_LOGGED',
@@ -619,6 +639,7 @@ router.post(
       );
 
       await writeAuditLog(client, {
+        tenantId: obs.tenant_id,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'OBSERVATION_CLARIFICATION_ADDED',
@@ -655,8 +676,8 @@ router.post(
         `SELECT ao.*, b.region_id, b.code AS branch_code
          FROM auditor_observations ao
          JOIN branches b ON b.id = ao.branch_id
-         WHERE ao.id = $1 FOR UPDATE`,
-        [req.params.id]
+         WHERE ao.id = $1 AND ao.tenant_id = $2::uuid FOR UPDATE`,
+        [req.params.id, req.auth.tenantId]
       );
       const obs = obsRes.rows[0];
       if (!obs) throw new AppError(404, 'Observation not found', 'NOT_FOUND');
@@ -679,6 +700,7 @@ router.post(
       }
 
       await notifyRoleUsers(client, {
+        tenantId: obs.tenant_id,
         roles:
           decision === 'FORWARDED_TO_BRANCH'
             ? ['BRANCH_USER']
@@ -698,6 +720,7 @@ router.post(
       });
 
       await writeAuditLog(client, {
+        tenantId: obs.tenant_id,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: `HO_OBSERVATION_${decision}`,

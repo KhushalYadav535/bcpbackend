@@ -147,7 +147,7 @@ export async function analyzeAndStoreEvidence(
     stampData = {},
   }
 ) {
-  const { settings } = await getActiveSettings(client);
+  const { settings } = await getActiveSettings(client, branch.tenant_id);
   const sha256Hash = sha256Hex(buffer);
   const isImage = mimeType.startsWith('image/');
   const year = new Date().getUTCFullYear();
@@ -165,12 +165,13 @@ export async function analyzeAndStoreEvidence(
   if (!scan.clean) {
     const rejRes = await client.query(
       `INSERT INTO evidence_files (
-        branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
+        tenant_id, branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
         file_name, mime_type, file_size, storage_path, quarantine_path, sha256_hash,
         evidence_status, scan_status, storage_tier, flags, has_flags, year
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'REJECTED',$12,'HOT',$13,true,$14)
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'REJECTED',$13,'HOT',$14,true,$15)
       RETURNING *`,
       [
+        branch.tenant_id,
         branch.id,
         recordId,
         recordVersionId,
@@ -195,6 +196,7 @@ export async function analyzeAndStoreEvidence(
     );
 
     await writeAuditLog(client, {
+      tenantId: branch.tenant_id,
       actorUserId: uploadedBy,
       actorRole,
       action: 'EVIDENCE_QUARANTINE_REJECTED',
@@ -267,9 +269,9 @@ export async function analyzeAndStoreEvidence(
     `SELECT e.id, e.branch_id, b.code AS branch_code, e.created_at
      FROM evidence_files e
      JOIN branches b ON b.id = e.branch_id
-     WHERE e.sha256_hash = $1 AND e.evidence_status = 'VERIFIED'
+     WHERE e.tenant_id = $1::uuid AND e.sha256_hash = $2 AND e.evidence_status = 'VERIFIED'
      LIMIT 5`,
-    [sha256Hash]
+    [branch.tenant_id, sha256Hash]
   );
   if (dupRes.rows.length > 0) {
     flags.push({
@@ -285,12 +287,13 @@ export async function analyzeAndStoreEvidence(
       `SELECT e.id, e.branch_id, b.code AS branch_code, e.perceptual_hash, e.sha256_hash
        FROM evidence_files e
        JOIN branches b ON b.id = e.branch_id
-       WHERE e.perceptual_hash IS NOT NULL
+       WHERE e.tenant_id = $1::uuid
+         AND e.perceptual_hash IS NOT NULL
          AND e.evidence_status = 'VERIFIED'
-         AND e.sha256_hash <> $1
+         AND e.sha256_hash <> $2
        ORDER BY e.created_at DESC
        LIMIT 300`,
-      [sha256Hash]
+      [branch.tenant_id, sha256Hash]
     );
     const similarMatches = [];
     for (const row of pCandidates.rows) {
@@ -357,12 +360,13 @@ export async function analyzeAndStoreEvidence(
     if (settings.integrityBlocksCapture === true) {
       const rejIntRes = await client.query(
         `INSERT INTO evidence_files (
-          branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
+          tenant_id, branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
           file_name, mime_type, file_size, storage_path, quarantine_path, sha256_hash,
           evidence_status, scan_status, storage_tier, flags, has_flags, year
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'REJECTED','CLEAN','HOT',$12,true,$13)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'REJECTED','CLEAN','HOT',$13,true,$14)
         RETURNING *`,
         [
+          branch.tenant_id,
           branch.id,
           recordId,
           recordVersionId,
@@ -380,6 +384,7 @@ export async function analyzeAndStoreEvidence(
       );
 
       await writeAuditLog(client, {
+        tenantId: branch.tenant_id,
         actorUserId: uploadedBy,
         actorRole,
         action: 'EVIDENCE_INTEGRITY_BLOCKED',
@@ -424,16 +429,17 @@ export async function analyzeAndStoreEvidence(
 
   const insertRes = await client.query(
     `INSERT INTO evidence_files (
-      branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
+      tenant_id, branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
       file_name, mime_type, file_size, storage_path, quarantine_path, sha256_hash, perceptual_hash,
       width, height, latitude, longitude, gps_accuracy_m, distance_from_branch_m,
       captured_at, device_info, stamp_data, flags, has_flags, year,
       evidence_status, scan_status, storage_tier, object_lock_until
     ) VALUES (
-      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,
-      'VERIFIED','CLEAN','HOT',$25
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,
+      'VERIFIED','CLEAN','HOT',$26
     ) RETURNING *`,
     [
+      branch.tenant_id,
       branch.id,
       recordId,
       recordVersionId,
@@ -484,6 +490,7 @@ export async function analyzeAndStoreEvidence(
 
   if (usagePct >= 80) {
     await notifyRoleUsers(client, {
+      tenantId: branch.tenant_id,
       roles: ['BRANCH_USER', 'SYSTEM_ADMIN', 'HO_SUPERVISOR'],
       branchId: branch.id,
       eventType: 'STORAGE_80_PERCENT',
@@ -498,6 +505,7 @@ export async function analyzeAndStoreEvidence(
   }
 
   await writeAuditLog(client, {
+    tenantId: branch.tenant_id,
     actorUserId: uploadedBy,
     actorRole,
     action: 'EVIDENCE_VERIFIED_PROMOTED',

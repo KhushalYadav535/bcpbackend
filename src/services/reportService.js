@@ -12,18 +12,19 @@ import { getActiveSettings } from './settingsService.js';
 async function buildReportPayload(job) {
   const params = job.params || {};
   const asOf = params.asOf || new Date().toISOString();
-  const { versionNumber } = await getActiveSettings();
+  const tenantId = job.tenant_id;
+  const { versionNumber } = await getActiveSettings(null, tenantId);
 
   if (job.report_type === 'BRANCH_STATEMENT') {
     const branchId = params.branchId;
     const branchRes = await query(
       `SELECT b.*, r.name AS region_name, r.code AS region_code
        FROM branches b JOIN regions r ON r.id = b.region_id
-       WHERE b.id = $1`,
-      [branchId]
+       WHERE b.id = $1 AND b.tenant_id = $2::uuid`,
+      [branchId, tenantId]
     );
     const branch = branchRes.rows[0];
-    const score = await computeBranchScore(branchId, asOf);
+    const score = await computeBranchScore(branchId, asOf, tenantId);
     const rowsRes = await query(
       `SELECT cr.record_code, p.code AS parameter_code, p.category, pv.title, pv.is_critical,
               cr.lifecycle_status, cr.due_for_refresh, cr.refresh_due_date,
@@ -64,8 +65,8 @@ async function buildReportPayload(job) {
   }
 
   if (job.report_type === 'AUDITOR_OBSERVATIONS') {
-    const conds = ['1=1'];
-    const qParams = [];
+    const conds = ['b.tenant_id = $1::uuid'];
+    const qParams = [tenantId];
     if (params.visitId) {
       qParams.push(params.visitId);
       conds.push(`ao.visit_id = $${qParams.length}`);
@@ -113,8 +114,8 @@ async function buildReportPayload(job) {
   }
 
   if (job.report_type === 'SCORE_TRENDS') {
-    const scope = await computeScopeDashboardScores({ asOf });
-    const trends = await computeScoreTrends({ points: 6 });
+    const scope = await computeScopeDashboardScores({ tenantId, asOf });
+    const trends = await computeScoreTrends({ tenantId, points: 6 });
     return {
       title: 'Compliance Score Trends & Category Ranking Report',
       subtitle: `Bank Mean Score: ${scope.bankScore}% (Grade ${scope.bankGrade}) across ${scope.branchCount} branches`,
@@ -144,8 +145,10 @@ async function buildReportPayload(job) {
      LEFT JOIN compliance_records cr ON cr.branch_id = b.id
      LEFT JOIN record_decisions rd ON rd.record_id = cr.id AND rd.actor_role = 'RO_CHECKER'
      LEFT JOIN record_versions rv ON rv.id = rd.record_version_id
+     WHERE r.tenant_id = $1::uuid
      GROUP BY r.id, r.code, r.name
-     ORDER BY r.code`
+     ORDER BY r.code`,
+    [tenantId]
   );
   return {
     title: 'RO Quality Indicators Report',

@@ -14,7 +14,8 @@ import parameterRoutes from './routes/parameterRoutes.js';
 import auditorRoutes from './routes/auditorRoutes.js';
 import scoringRoutes from './routes/scoringRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
-import { requireAuth, assertBranchInScope } from './middleware/auth.js';
+import superAdminRoutes from './routes/superAdminRoutes.js';
+import { requireAuth, requireTenantContext, assertBranchInScope } from './middleware/auth.js';
 import { asyncHandler } from './utils/errors.js';
 
 export function createApp() {
@@ -70,6 +71,7 @@ export function createApp() {
     '/api/branches/:branchId/register',
     generalLimiter,
     requireAuth,
+    requireTenantContext,
     asyncHandler(async (req, res) => {
       await assertBranchInScope(req.auth, req.params.branchId);
       return listRegistersHandler(req, res);
@@ -81,6 +83,7 @@ export function createApp() {
   app.use('/api/auditor', generalLimiter, auditorRoutes);
   app.use('/api/scoring', generalLimiter, scoringRoutes);
   app.use('/api/admin', generalLimiter, adminRoutes);
+  app.use('/api/super-admin', generalLimiter, superAdminRoutes);
 
   app.use(errorHandler);
   return app;

@@ -11,9 +11,11 @@ import {
   buildBranchScopeClause,
   requireAuth,
   requireRoles,
+  requireTenantContext,
 } from '../middleware/auth.js';
 
 const router = express.Router();
+router.use(requireAuth, requireTenantContext);
 
 // 1. RO Checker Queue (HO-referred items ALWAYS prioritized first + Cursor Pagination)
 router.get(
@@ -121,7 +123,7 @@ async function applyRoDecision(client, { req, recordId, decisionType, reasonCode
     }
   }
 
-  const { settings } = await getActiveSettings(client);
+  const { settings } = await getActiveSettings(client, rec.tenant_id);
   const refreshDays = rec.refresh_period_days || settings.refreshDaysDefault || 90;
 
   // Execute sanctioned DB transition function bcp.decide_version(...)
@@ -143,6 +145,7 @@ async function applyRoDecision(client, { req, recordId, decisionType, reasonCode
   ).rows[0];
 
   await notifyRoleUsers(client, {
+    tenantId: rec.tenant_id,
     roles: ['BRANCH_USER'],
     branchId: rec.branch_id,
     eventType:
@@ -165,6 +168,7 @@ async function applyRoDecision(client, { req, recordId, decisionType, reasonCode
 
   if (txRow.repeat_alert_triggered) {
     await notifyRoleUsers(client, {
+      tenantId: rec.tenant_id,
       roles: ['HO_SUPERVISOR'],
       eventType: 'RETURN_3X_90D',
       title: `Repeated Return Alert (3x in 90d): ${rec.record_code}`,
@@ -178,6 +182,7 @@ async function applyRoDecision(client, { req, recordId, decisionType, reasonCode
   }
 
   await writeAuditLog(client, {
+    tenantId: rec.tenant_id,
     actorUserId: req.auth.user.id,
     actorRole: req.auth.activeRole,
     action: `RO_DECISION_${decisionType}`,
@@ -298,6 +303,7 @@ router.post(
       );
       const rec = recRes.rows[0];
       if (!rec) throw new AppError(404, 'Record not found', 'NOT_FOUND');
+      await assertBranchInScope(req.auth, rec.branch_id, client);
 
       const supRes = await client.query(
         `SELECT * FROM bcp.ho_supervise($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::text)`,
@@ -310,6 +316,7 @@ router.post(
 
       if (action === 'HO_REFER_TO_RO') {
         await notifyRoleUsers(client, {
+          tenantId: rec.tenant_id,
           roles: ['RO_CHECKER'],
           regionId: rec.region_id,
           eventType: 'REFERRED',
@@ -323,6 +330,7 @@ router.post(
         });
       } else {
         await notifyRoleUsers(client, {
+          tenantId: rec.tenant_id,
           roles: ['BRANCH_USER'],
           branchId: rec.branch_id,
           eventType: action === 'HO_REQUEST_REFRESH' ? 'REFRESH_REQUESTED' : 'RETURNED',
@@ -337,6 +345,7 @@ router.post(
       }
 
       await writeAuditLog(client, {
+        tenantId: rec.tenant_id,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: `HO_SUPERVISION_${action}`,
@@ -375,8 +384,8 @@ router.post(
     const { scopeType, scopeId, note } = schema.parse(req.body);
 
     const out = await withTransaction(async (client) => {
-      const conds = ['1=1'];
-      const params = [];
+      const conds = ['cr.tenant_id = $1::uuid'];
+      const params = [req.auth.tenantId];
       if (scopeType === 'BRANCH') {
         if (!scopeId) throw new AppError(400, 'scopeId required for BRANCH scope', 'BAD_SCOPE');
         params.push(scopeId);
@@ -409,6 +418,7 @@ router.post(
       const distinctBranches = Array.from(new Set(targetRes.rows.map((r) => r.branch_id)));
       for (const bId of distinctBranches) {
         await notifyRoleUsers(client, {
+          tenantId: req.auth.tenantId,
           roles: ['BRANCH_USER'],
           branchId: bId,
           eventType: 'REFRESH_REQUESTED',
@@ -421,6 +431,7 @@ router.post(
       }
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'HO_BULK_REFRESH_REQUESTED',
@@ -441,7 +452,7 @@ router.get(
   '/ho/alerts',
   requireAuth,
   requireRoles('HO_SUPERVISOR', 'HO_APPROVER', 'HO_VIEWER', 'SYSTEM_ADMIN'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
     const repeatReturns = await query(
       `SELECT cr.*, b.code AS branch_code, b.name AS branch_name, r.name AS region_name,
               p.code AS parameter_code, pv.title AS parameter_title
@@ -450,8 +461,9 @@ router.get(
        JOIN regions r ON r.id = b.region_id
        JOIN parameters p ON p.id = cr.parameter_id
        JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
-       WHERE cr.return_count_90d >= 3
-       ORDER BY cr.return_count_90d DESC, cr.updated_at DESC`
+       WHERE cr.tenant_id = $1::uuid AND cr.return_count_90d >= 3
+       ORDER BY cr.return_count_90d DESC, cr.updated_at DESC`,
+      [req.auth.tenantId]
     );
 
     const slaBreaches = await query(
@@ -463,9 +475,11 @@ router.get(
        JOIN regions r ON r.id = b.region_id
        JOIN parameters p ON p.id = cr.parameter_id
        JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
-       WHERE cr.ro_sla_breached = true
+       WHERE cr.tenant_id = $1::uuid
+         AND cr.ro_sla_breached = true
          AND cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO')
-       ORDER BY cr.last_submitted_at ASC`
+       ORDER BY cr.last_submitted_at ASC`,
+      [req.auth.tenantId]
     );
 
     res.json({

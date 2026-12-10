@@ -11,9 +11,10 @@ import { analyzeAndStoreEvidence } from '../services/evidenceService.js';
 import { renderSampleImageBuffer } from '../services/sampleService.js';
 import { getActiveSettings } from '../services/settingsService.js';
 import { writeAuditLog } from '../services/auditService.js';
-import { assertBranchInScope, requireAuth } from '../middleware/auth.js';
+import { assertBranchInScope, requireAuth, requireTenantContext } from '../middleware/auth.js';
 
 const router = express.Router();
+router.use(requireAuth, requireTenantContext);
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 20 * 1024 * 1024 },
@@ -124,10 +125,11 @@ router.post(
 
     const ins = await query(
       `INSERT INTO resumable_uploads (
-        branch_id, uploaded_by, file_name, mime_type, total_size, total_chunks, expected_sha256, metadata
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        tenant_id, branch_id, uploaded_by, file_name, mime_type, total_size, total_chunks, expected_sha256, metadata
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
       RETURNING *`,
       [
+        req.auth.tenantId,
         body.branchId,
         req.auth.user.id,
         body.fileName,
@@ -150,7 +152,10 @@ router.put(
   asyncHandler(async (req, res) => {
     const { uploadId } = req.params;
     const chunkIndex = Number(req.params.chunkIndex);
-    const upRes = await query('SELECT * FROM resumable_uploads WHERE id = $1', [uploadId]);
+    const upRes = await query(
+      'SELECT * FROM resumable_uploads WHERE id = $1 AND tenant_id = $2::uuid',
+      [uploadId, req.auth.tenantId]
+    );
     const up = upRes.rows[0];
     if (!up || up.status !== 'IN_PROGRESS') {
       throw new AppError(404, 'Active resumable upload session not found', 'NOT_FOUND');
@@ -188,7 +193,10 @@ router.get(
   '/uploads/:uploadId/status',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const upRes = await query('SELECT * FROM resumable_uploads WHERE id = $1', [req.params.uploadId]);
+    const upRes = await query(
+      'SELECT * FROM resumable_uploads WHERE id = $1 AND tenant_id = $2::uuid',
+      [req.params.uploadId, req.auth.tenantId]
+    );
     if (!upRes.rows[0]) throw new AppError(404, 'Upload session not found', 'NOT_FOUND');
     res.json({ upload: upRes.rows[0] });
   })
@@ -198,7 +206,10 @@ router.post(
   '/uploads/:uploadId/complete',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const upRes = await query('SELECT * FROM resumable_uploads WHERE id = $1', [req.params.uploadId]);
+    const upRes = await query(
+      'SELECT * FROM resumable_uploads WHERE id = $1 AND tenant_id = $2::uuid',
+      [req.params.uploadId, req.auth.tenantId]
+    );
     const up = upRes.rows[0];
     if (!up) throw new AppError(404, 'Upload session not found', 'NOT_FOUND');
     if (up.status !== 'IN_PROGRESS') throw new AppError(400, 'Upload already completed', 'ALREADY_COMPLETED');
@@ -272,7 +283,7 @@ router.get(
     const { branchId } = req.params;
     await assertBranchInScope(req.auth, branchId);
     const year = Number(req.query.year || new Date().getUTCFullYear());
-    const { settings } = await getActiveSettings();
+    const { settings } = await getActiveSettings(null, req.auth.tenantId);
 
     const usageRes = await query(
       `SELECT
@@ -374,6 +385,7 @@ router.get(
 
     await withTransaction((client) =>
       writeAuditLog(client, {
+        tenantId: ev.tenant_id,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'EVIDENCE_VIEWED',

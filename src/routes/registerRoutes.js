@@ -12,9 +12,11 @@ import {
   buildBranchScopeClause,
   requireAuth,
   requireRoles,
+  requireTenantContext,
 } from '../middleware/auth.js';
 
 const router = express.Router();
+router.use(requireAuth, requireTenantContext);
 
 function decodeCursor(cursorStr) {
   if (!cursorStr) return null;
@@ -94,6 +96,8 @@ export async function listRegistersHandler(req, res) {
   const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 300);
   const offset = decodeCursor(req.query.cursor) ?? 0;
 
+  params.push(req.auth.user.id);
+  const userIdx = params.length;
   params.push(limit + 1);
   const limitIdx = params.length;
   params.push(offset);
@@ -122,7 +126,7 @@ export async function listRegistersHandler(req, res) {
             rd_latest.comment AS last_decision_comment,
             rd_latest.decided_at AS last_decided_at,
             (SELECT COUNT(*)::int FROM evidence_files ef WHERE ef.record_version_id = cr.latest_version_id AND ef.has_flags = true) AS latest_flag_count,
-            (SELECT status FROM record_drafts d WHERE d.record_id = cr.id AND d.user_id = '${req.auth.user.id}' LIMIT 1) AS my_draft_status
+            (SELECT status FROM record_drafts d WHERE d.record_id = cr.id AND d.user_id = $${userIdx}::uuid LIMIT 1) AS my_draft_status
      FROM compliance_records cr
      JOIN branches b ON b.id = cr.branch_id
      JOIN regions r ON r.id = b.region_id
@@ -273,7 +277,7 @@ router.get(
       [record.id]
     );
 
-    const { settings } = await getActiveSettings();
+    const { settings } = await getActiveSettings(null, record.tenant_id);
 
     res.setHeader('ETag', `"${record.version_lock}"`);
     res.json({
@@ -381,9 +385,9 @@ router.put(
 
       const upsert = await client.query(
         `INSERT INTO record_drafts (
-          record_id, user_id, base_version_lock, status, response_type, field_responses,
+          tenant_id, record_id, user_id, base_version_lock, status, response_type, field_responses,
           na_reason, action_plan, target_date, validation_errors, conflict_details, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
         ON CONFLICT (record_id, user_id)
         DO UPDATE SET
           base_version_lock = EXCLUDED.base_version_lock,
@@ -398,6 +402,7 @@ router.put(
           updated_at = NOW()
         RETURNING *`,
         [
+          rec.tenant_id,
           rec.id,
           req.auth.user.id,
           expectedLock ?? rec.version_lock,
@@ -460,9 +465,9 @@ async function submitRecordVersionCore(client, { req, recordId, body }) {
     };
     await client.query(
       `INSERT INTO record_drafts (
-        record_id, user_id, base_version_lock, status, response_type, field_responses,
+        tenant_id, record_id, user_id, base_version_lock, status, response_type, field_responses,
         na_reason, action_plan, target_date, validation_errors, conflict_details, updated_at
-      ) VALUES ($1,$2,$3,'NEEDS_REVIEW',$4,$5,$6,$7,$8,'[]'::jsonb,$9,NOW())
+      ) VALUES ($1,$2,$3,$4,'NEEDS_REVIEW',$5,$6,$7,$8,$9,'[]'::jsonb,$10,NOW())
       ON CONFLICT (record_id, user_id)
       DO UPDATE SET
         status = 'NEEDS_REVIEW',
@@ -474,6 +479,7 @@ async function submitRecordVersionCore(client, { req, recordId, body }) {
         conflict_details = EXCLUDED.conflict_details,
         updated_at = NOW()`,
       [
+        rec.tenant_id,
         rec.id,
         req.auth.user.id,
         expectedLock,
@@ -540,6 +546,7 @@ async function submitRecordVersionCore(client, { req, recordId, body }) {
   const version = verRes.rows[0];
 
   await notifyRoleUsers(client, {
+    tenantId: rec.tenant_id,
     roles: ['RO_CHECKER'],
     regionId: rec.region_id,
     eventType: 'SUBMITTED',
@@ -553,6 +560,7 @@ async function submitRecordVersionCore(client, { req, recordId, body }) {
   });
 
   await writeAuditLog(client, {
+    tenantId: rec.tenant_id,
     actorUserId: req.auth.user.id,
     actorRole: req.auth.activeRole,
     action: 'RECORD_VERSION_SUBMITTED',

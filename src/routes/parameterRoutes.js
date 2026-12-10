@@ -8,9 +8,10 @@ import { evaluateApplicability, SUPPORTED_FIELD_TYPES } from '../utils/rulesEngi
 import { writeAuditLog } from '../services/auditService.js';
 import { notifyRoleUsers } from '../services/notificationService.js';
 import { syncRegisterForParameterVersion } from '../services/registerSyncService.js';
-import { requireAuth, requireRoles } from '../middleware/auth.js';
+import { requireAuth, requireRoles, requireTenantContext } from '../middleware/auth.js';
 
 const router = express.Router();
+router.use(requireAuth, requireTenantContext);
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 const fieldSchemaZod = z.object({
@@ -27,7 +28,7 @@ const fieldSchemaZod = z.object({
 router.get(
   '/',
   requireAuth,
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
     const paramsRes = await query(
       `SELECT p.*,
               (SELECT row_to_json(av) FROM (
@@ -42,7 +43,9 @@ router.get(
                FROM parameter_versions pv
                WHERE pv.parameter_id = p.id) AS versions
        FROM parameters p
-       ORDER BY p.category ASC, p.code ASC`
+       WHERE p.tenant_id = $1::uuid
+       ORDER BY p.category ASC, p.code ASC`,
+      [req.auth.tenantId]
     );
     res.json({ parameters: paramsRes.rows });
   })
@@ -58,8 +61,9 @@ router.post(
       `SELECT b.id, b.code, b.name, b.category, b.city, b.state, b.attributes, r.code AS region_code, r.name AS region_name
        FROM branches b
        JOIN regions r ON r.id = b.region_id
-       WHERE b.is_active = true
-       ORDER BY b.code`
+       WHERE b.is_active = true AND b.tenant_id = $1::uuid
+       ORDER BY b.code`,
+      [req.auth.tenantId]
     );
     const matched = branchesRes.rows.filter((b) =>
       evaluateApplicability(b, applicabilityRules)
@@ -99,21 +103,22 @@ router.post(
 
     const out = await withTransaction(async (client) => {
       const pIns = await client.query(
-        `INSERT INTO parameters (code, category, category_hi, created_by)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO parameters (tenant_id, code, category, category_hi, created_by)
+         VALUES ($1, $2, $3, $4, $5)
          RETURNING *`,
-        [body.code.toUpperCase().trim(), body.category, body.categoryHi, req.auth.user.id]
+        [req.auth.tenantId, body.code.toUpperCase().trim(), body.category, body.categoryHi, req.auth.user.id]
       );
       const param = pIns.rows[0];
 
       const vIns = await client.query(
         `INSERT INTO parameter_versions (
-          parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
+          tenant_id, parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
           guidance_text, guidance_text_hi, sample_photo_url, is_critical, weight,
           refresh_period_days, fields_schema, applicability_rules, require_reverify_on_activate, created_by
-        ) VALUES ($1, 1, 'DRAFT', $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        ) VALUES ($1, $2, 1, 'DRAFT', $3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
         RETURNING *`,
         [
+          req.auth.tenantId,
           param.id,
           body.title,
           body.titleHi,
@@ -132,6 +137,7 @@ router.post(
       );
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'PARAMETER_DRAFT_CREATED',
@@ -155,7 +161,10 @@ router.post(
   requireRoles('HO_SUPERVISOR', 'SYSTEM_ADMIN'),
   asyncHandler(async (req, res) => {
     const out = await withTransaction(async (client) => {
-      const pRes = await client.query('SELECT * FROM parameters WHERE id = $1', [req.params.id]);
+      const pRes = await client.query(
+        'SELECT * FROM parameters WHERE id = $1 AND tenant_id = $2::uuid',
+        [req.params.id, req.auth.tenantId]
+      );
       if (!pRes.rows[0]) throw new AppError(404, 'Parameter not found', 'NOT_FOUND');
 
       const maxRes = await client.query(
@@ -167,12 +176,13 @@ router.post(
       const body = req.body || {};
       const ins = await client.query(
         `INSERT INTO parameter_versions (
-          parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
+          tenant_id, parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
           guidance_text, guidance_text_hi, sample_photo_url, is_critical, weight,
           refresh_period_days, fields_schema, applicability_rules, require_reverify_on_activate, created_by
-        ) VALUES ($1,$2,'DRAFT',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+        ) VALUES ($1,$2,$3,'DRAFT',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
         RETURNING *`,
         [
+          req.auth.tenantId,
           req.params.id,
           nextVer,
           body.title,
@@ -192,6 +202,7 @@ router.post(
       );
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'PARAMETER_VERSION_DRAFTED',
@@ -215,9 +226,10 @@ router.put(
   requireRoles('HO_SUPERVISOR', 'SYSTEM_ADMIN'),
   asyncHandler(async (req, res) => {
     const out = await withTransaction(async (client) => {
-      const vRes = await client.query('SELECT * FROM parameter_versions WHERE id = $1 FOR UPDATE', [
-        req.params.versionId,
-      ]);
+      const vRes = await client.query(
+        'SELECT * FROM parameter_versions WHERE id = $1 AND tenant_id = $2::uuid FOR UPDATE',
+        [req.params.versionId, req.auth.tenantId]
+      );
       const v = vRes.rows[0];
       if (!v) throw new AppError(404, 'Parameter version not found', 'NOT_FOUND');
       if (v.status !== 'DRAFT') {
@@ -274,8 +286,8 @@ router.post(
         `SELECT pv.*, p.code AS parameter_code
          FROM parameter_versions pv
          JOIN parameters p ON p.id = pv.parameter_id
-         WHERE pv.id = $1 FOR UPDATE`,
-        [req.params.versionId]
+         WHERE pv.id = $1 AND pv.tenant_id = $2::uuid FOR UPDATE`,
+        [req.params.versionId, req.auth.tenantId]
       );
       const v = vRes.rows[0];
       if (!v) throw new AppError(404, 'Parameter version not found', 'NOT_FOUND');
@@ -292,6 +304,7 @@ router.post(
       );
 
       await notifyRoleUsers(client, {
+        tenantId: v.tenant_id,
         roles: ['HO_APPROVER'],
         excludeUserId: req.auth.user.id,
         eventType: 'PARAMETER_PENDING_APPROVAL',
@@ -305,6 +318,7 @@ router.post(
       });
 
       await writeAuditLog(client, {
+        tenantId: v.tenant_id,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'PARAMETER_SUBMITTED_FOR_APPROVAL',
@@ -326,7 +340,7 @@ router.get(
   '/pending-approvals',
   requireAuth,
   requireRoles('HO_APPROVER', 'HO_SUPERVISOR', 'SYSTEM_ADMIN'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
     const [pvRes, brRes] = await Promise.all([
       query(
         `SELECT pv.*, p.code AS parameter_code, p.category,
@@ -340,10 +354,14 @@ router.get(
          JOIN parameters p ON p.id = pv.parameter_id
          LEFT JOIN users u_sub ON u_sub.id = pv.submitted_by
          LEFT JOIN users u_cre ON u_cre.id = pv.created_by
-         WHERE pv.status = 'PENDING_APPROVAL'
-         ORDER BY pv.created_at ASC`
+         WHERE pv.status = 'PENDING_APPROVAL' AND pv.tenant_id = $1::uuid
+         ORDER BY pv.created_at ASC`,
+        [req.auth.tenantId]
       ),
-      query('SELECT id, code, name, category, attributes FROM branches WHERE is_active = true ORDER BY code ASC'),
+      query(
+        'SELECT id, code, name, category, attributes FROM branches WHERE is_active = true AND tenant_id = $1::uuid ORDER BY code ASC',
+        [req.auth.tenantId]
+      ),
     ]);
 
     const pendingParameters = pvRes.rows.map((pv) => {
@@ -376,8 +394,8 @@ router.post(
         `SELECT pv.*, p.id AS p_id, p.code AS parameter_code, p.category
          FROM parameter_versions pv
          JOIN parameters p ON p.id = pv.parameter_id
-         WHERE pv.id = $1 FOR UPDATE`,
-        [req.params.versionId]
+         WHERE pv.id = $1 AND pv.tenant_id = $2::uuid FOR UPDATE`,
+        [req.params.versionId, req.auth.tenantId]
       );
       const v = vRes.rows[0];
       if (!v) throw new AppError(404, 'Parameter version not found', 'NOT_FOUND');
@@ -401,6 +419,7 @@ router.post(
           [v.id, req.auth.user.id, comment]
         );
         await writeAuditLog(client, {
+          tenantId: v.tenant_id,
           actorUserId: req.auth.user.id,
           actorRole: req.auth.activeRole,
           action: 'PARAMETER_VERSION_REJECTED',
@@ -430,13 +449,14 @@ router.post(
       const activeVersion = act.rows[0];
 
       const syncSummary = await syncRegisterForParameterVersion(client, {
-        parameter: { id: v.p_id, code: v.parameter_code, category: v.category },
+        parameter: { id: v.p_id, tenant_id: v.tenant_id, code: v.parameter_code, category: v.category },
         parameterVersion: activeVersion,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
       });
 
       await notifyRoleUsers(client, {
+        tenantId: v.tenant_id,
         roles: ['BRANCH_USER', 'RO_CHECKER', 'HO_SUPERVISOR'],
         eventType: 'PARAMETER_ACTIVATED',
         title: `RBI Parameter Activated: ${v.parameter_code} v${v.version_number}`,
@@ -449,6 +469,7 @@ router.post(
       });
 
       await writeAuditLog(client, {
+        tenantId: v.tenant_id,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'PARAMETER_VERSION_APPROVED',
@@ -480,12 +501,18 @@ router.post(
       const upd = await client.query(
         `UPDATE parameter_versions
          SET status = 'RETIRED', reviewed_by = $2, review_comment = COALESCE($3, 'Retired')
-         WHERE id = $1 AND status = 'ACTIVE'
+         WHERE id = $1 AND tenant_id = $4::uuid AND status = 'ACTIVE'
          RETURNING *`,
-        [req.params.versionId, req.auth.user.id, req.body?.comment || 'Retired by approver']
+        [
+          req.params.versionId,
+          req.auth.user.id,
+          req.body?.comment || 'Retired by approver',
+          req.auth.tenantId,
+        ]
       );
       if (!upd.rows[0]) throw new AppError(404, 'Active parameter version not found', 'NOT_FOUND');
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'PARAMETER_VERSION_RETIRED',
@@ -503,15 +530,16 @@ router.post(
 router.get(
   '/export.xlsx',
   requireAuth,
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
     const { rows } = await query(
       `SELECT p.code, p.category, p.category_hi, pv.version_number, pv.status, pv.title, pv.title_hi,
               pv.rbi_circular_ref, pv.is_critical, pv.weight, pv.refresh_period_days,
               pv.fields_schema, pv.applicability_rules
        FROM parameters p
        JOIN parameter_versions pv ON pv.parameter_id = p.id
-       WHERE pv.status IN ('ACTIVE', 'DRAFT', 'PENDING_APPROVAL')
-       ORDER BY p.code, pv.version_number DESC`
+       WHERE p.tenant_id = $1::uuid AND pv.status IN ('ACTIVE', 'DRAFT', 'PENDING_APPROVAL')
+       ORDER BY p.code, pv.version_number DESC`,
+      [req.auth.tenantId]
     );
 
     const wb = new ExcelJS.Workbook();
@@ -588,12 +616,21 @@ router.post(
         if (!obj.code || !obj.title) continue;
 
         const code = String(obj.code).toUpperCase().trim();
-        let pRes = await client.query('SELECT * FROM parameters WHERE code = $1', [code]);
+        let pRes = await client.query(
+          'SELECT * FROM parameters WHERE code = $1 AND tenant_id = $2::uuid',
+          [code, req.auth.tenantId]
+        );
         let paramId = pRes.rows[0]?.id;
         if (!paramId) {
           const ins = await client.query(
-            'INSERT INTO parameters (code, category, category_hi, created_by) VALUES ($1,$2,$3,$4) RETURNING id',
-            [code, String(obj.category || 'General'), String(obj.category_hi || ''), req.auth.user.id]
+            'INSERT INTO parameters (tenant_id, code, category, category_hi, created_by) VALUES ($1,$2,$3,$4,$5) RETURNING id',
+            [
+              req.auth.tenantId,
+              code,
+              String(obj.category || 'General'),
+              String(obj.category_hi || ''),
+              req.auth.user.id,
+            ]
           );
           paramId = ins.rows[0].id;
         }
@@ -621,11 +658,12 @@ router.post(
 
         const vIns = await client.query(
           `INSERT INTO parameter_versions (
-            parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
+            tenant_id, parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
             is_critical, weight, refresh_period_days, fields_schema, applicability_rules, created_by
-          ) VALUES ($1,$2,'DRAFT',$3,$4,$5,$6,$7,$8,$9,$10,$11)
+          ) VALUES ($1,$2,$3,'DRAFT',$4,$5,$6,$7,$8,$9,$10,$11,$12)
           RETURNING *`,
           [
+            req.auth.tenantId,
             paramId,
             nextVer,
             String(obj.title),
@@ -643,6 +681,7 @@ router.post(
       }
 
       await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
         actorRole: req.auth.activeRole,
         action: 'PARAMETERS_IMPORTED_AS_DRAFTS',

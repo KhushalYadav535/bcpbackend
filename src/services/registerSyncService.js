@@ -10,14 +10,21 @@ export async function syncRegisterForParameterVersion(
   client,
   { parameter, parameterVersion, actorUserId = null, actorRole = 'SYSTEM_ADMIN' }
 ) {
+  let tenantId = parameter.tenant_id;
+  if (!tenantId) {
+    const pRes = await client.query('SELECT tenant_id FROM parameters WHERE id = $1', [parameter.id]);
+    tenantId = pRes.rows[0]?.tenant_id;
+  }
+
   const branchesRes = await client.query(
     `SELECT b.*, r.code AS region_code
      FROM branches b
      JOIN regions r ON r.id = b.region_id
-     WHERE b.is_active = true`
+     WHERE b.is_active = true AND b.tenant_id = $1::uuid`,
+    [tenantId]
   );
 
-  const { settings } = await getActiveSettings(client);
+  const { settings } = await getActiveSettings(client, tenantId);
   const refreshDays = parameterVersion.refresh_period_days || settings.refreshDaysDefault || 90;
 
   let createdCount = 0;
@@ -37,14 +44,15 @@ export async function syncRegisterForParameterVersion(
       const recordCode = `${branch.code}-${parameter.code}`;
       const ins = await client.query(
         `INSERT INTO compliance_records (
-          record_code, branch_id, parameter_id, current_parameter_version_id, lifecycle_status
-        ) VALUES ($1, $2, $3, $4, 'NOT_CAPTURED')
+          tenant_id, record_code, branch_id, parameter_id, current_parameter_version_id, lifecycle_status
+        ) VALUES ($1, $2, $3, $4, $5, 'NOT_CAPTURED')
         RETURNING *`,
-        [recordCode, branch.id, parameter.id, parameterVersion.id]
+        [tenantId, recordCode, branch.id, parameter.id, parameterVersion.id]
       );
       createdCount += 1;
 
       await writeAuditLog(client, {
+        tenantId,
         actorUserId,
         actorRole,
         action: 'REGISTER_RECORD_AUTO_CREATED',
@@ -84,6 +92,7 @@ export async function syncRegisterForParameterVersion(
       if (shouldFlagRefresh) {
         reverifyFlaggedCount += 1;
         await notifyRoleUsers(client, {
+          tenantId,
           roles: ['BRANCH_USER'],
           branchId: branch.id,
           eventType: 'REFRESH_REQUESTED',
@@ -113,7 +122,8 @@ export async function syncRegisterForBranch(
     `SELECT p.*, pv.id AS pv_id, pv.version_number, pv.applicability_rules, pv.title
      FROM parameters p
      JOIN parameter_versions pv ON pv.parameter_id = p.id
-     WHERE pv.status = 'ACTIVE'`
+     WHERE pv.status = 'ACTIVE' AND p.tenant_id = $1::uuid`,
+    [branch.tenant_id]
   );
 
   let createdCount = 0;
@@ -124,15 +134,16 @@ export async function syncRegisterForBranch(
     const recordCode = `${branch.code}-${row.code}`;
     const ins = await client.query(
       `INSERT INTO compliance_records (
-        record_code, branch_id, parameter_id, current_parameter_version_id, lifecycle_status
-      ) VALUES ($1, $2, $3, $4, 'NOT_CAPTURED')
+        tenant_id, record_code, branch_id, parameter_id, current_parameter_version_id, lifecycle_status
+      ) VALUES ($1, $2, $3, $4, $5, 'NOT_CAPTURED')
       ON CONFLICT (branch_id, parameter_id) DO NOTHING
       RETURNING *`,
-      [recordCode, branch.id, row.id, row.pv_id]
+      [branch.tenant_id, recordCode, branch.id, row.id, row.pv_id]
     );
     if (ins.rows.length > 0) {
       createdCount += 1;
       await writeAuditLog(client, {
+        tenantId: branch.tenant_id,
         actorUserId,
         actorRole,
         action: 'REGISTER_RECORD_AUTO_CREATED',

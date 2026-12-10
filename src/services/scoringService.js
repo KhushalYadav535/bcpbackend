@@ -21,15 +21,19 @@ function computeGrade(score, gradeBands, hasCriticalGap, criticalGradeCap) {
   return { grade: rawGrade, rawGrade, cappedByCriticalGap: false };
 }
 
-async function getSettingsAsOf(asOfDate) {
+async function getSettingsAsOf(asOfDate, tenantId = null) {
+  if (!tenantId) {
+    return { versionNumber: 1, settings: DEFAULT_SYSTEM_SETTINGS };
+  }
   const res = await query(
     `SELECT id, version_number, settings, activated_at
      FROM system_settings_versions
-     WHERE activated_at IS NOT NULL
+     WHERE tenant_id = $2::uuid
+       AND activated_at IS NOT NULL
        AND activated_at <= $1::timestamptz
      ORDER BY version_number DESC
      LIMIT 1`,
-    [asOfDate]
+    [asOfDate, tenantId]
   );
   if (res.rows.length > 0) {
     return {
@@ -38,7 +42,11 @@ async function getSettingsAsOf(asOfDate) {
     };
   }
   const activeRes = await query(
-    `SELECT version_number, settings FROM system_settings_versions WHERE status = 'ACTIVE' LIMIT 1`
+    `SELECT version_number, settings
+     FROM system_settings_versions
+     WHERE tenant_id = $1::uuid AND status = 'ACTIVE'
+     LIMIT 1`,
+    [tenantId]
   );
   if (activeRes.rows.length > 0) {
     return {
@@ -52,8 +60,17 @@ async function getSettingsAsOf(asOfDate) {
 /**
  * Reconstructs live or point-in-time branch compliance score from accepted records only.
  */
-export async function computeBranchScore(branchId, asOf = new Date().toISOString()) {
-  const { versionNumber, settings } = await getSettingsAsOf(asOf);
+export async function computeBranchScore(
+  branchId,
+  asOf = new Date().toISOString(),
+  tenantId = null
+) {
+  let effectiveTenantId = tenantId;
+  if (!effectiveTenantId) {
+    const bRes = await query('SELECT tenant_id FROM branches WHERE id = $1', [branchId]);
+    effectiveTenantId = bRes.rows[0]?.tenant_id || null;
+  }
+  const { versionNumber, settings } = await getSettingsAsOf(asOf, effectiveTenantId);
   const pointsMap = settings.scorePoints || DEFAULT_SYSTEM_SETTINGS.scorePoints;
 
   const recRes = await query(
@@ -205,21 +222,28 @@ export async function computeBranchScore(branchId, asOf = new Date().toISOString
 }
 
 export async function computeScopeDashboardScores({
+  tenantId = null,
   branchIds = null,
   regionId = null,
   asOf = new Date().toISOString(),
 }) {
   const params = [];
   const conds = ['b.is_active = true'];
+  if (tenantId) {
+    params.push(tenantId);
+    conds.push(`b.tenant_id = $${params.length}::uuid`);
+  }
   if (Array.isArray(branchIds)) {
     if (branchIds.length === 0) {
+      const { versionNumber } = await getSettingsAsOf(asOf, tenantId);
       return {
         asOf,
-        scoringConfigVersion: 1,
+        scoringConfigVersion: versionNumber,
         bankScore: 0,
         bankGrade: 'D',
         bankRawGrade: 'D',
         bankCappedByCriticalGap: false,
+        branchCount: 0,
         branches: [],
         regions: [],
         categoryRanking: [],
@@ -234,7 +258,7 @@ export async function computeScopeDashboardScores({
   }
 
   const branchesRes = await query(
-    `SELECT b.id, b.code, b.name, b.name_hi, b.category, b.region_id, r.code AS region_code, r.name AS region_name
+    `SELECT b.id, b.tenant_id, b.code, b.name, b.name_hi, b.category, b.region_id, r.code AS region_code, r.name AS region_name
      FROM branches b
      JOIN regions r ON r.id = b.region_id
      WHERE ${conds.join(' AND ')}
@@ -244,11 +268,17 @@ export async function computeScopeDashboardScores({
 
   // Compute branch scores concurrently across pool
   const scoresList = await Promise.all(
-    branchesRes.rows.map((b) => computeBranchScore(b.id, asOf))
+    branchesRes.rows.map((b) => computeBranchScore(b.id, asOf, b.tenant_id))
+  );
+
+  const effectiveTenantId = tenantId || branchesRes.rows[0]?.tenant_id || null;
+  const { versionNumber: fallbackConfigVersion, settings } = await getSettingsAsOf(
+    asOf,
+    effectiveTenantId
   );
 
   const branchScores = [];
-  let configVersion = 1;
+  let configVersion = fallbackConfigVersion;
   const catAcc = {};
   const regAcc = {};
 
@@ -310,7 +340,6 @@ export async function computeScopeDashboardScores({
 
   // Apply the exact same critical-gap grade cap rule consistently at bank/scope level
   const anyCriticalGap = branchScores.some((b) => b.criticalGapCount > 0);
-  const { settings } = await getSettingsAsOf(asOf);
   const bankGradeInfo = computeGrade(
     bankScore,
     settings.gradeBands,
@@ -342,7 +371,7 @@ export async function computeScopeDashboardScores({
   };
 }
 
-export async function computeScoreTrends({ branchIds = null, points = 6 }) {
+export async function computeScoreTrends({ tenantId = null, branchIds = null, points = 6 }) {
   const now = new Date();
   const timestamps = [];
   for (let i = points - 1; i >= 0; i -= 1) {
@@ -350,7 +379,7 @@ export async function computeScoreTrends({ branchIds = null, points = 6 }) {
     timestamps.push({ iso: d.toISOString(), date: d.toISOString().slice(0, 10) });
   }
   const snaps = await Promise.all(
-    timestamps.map((t) => computeScopeDashboardScores({ branchIds, asOf: t.iso }))
+    timestamps.map((t) => computeScopeDashboardScores({ tenantId, branchIds, asOf: t.iso }))
   );
   return timestamps.map((t, idx) => ({
     date: t.date,

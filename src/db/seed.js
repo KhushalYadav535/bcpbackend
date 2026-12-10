@@ -47,6 +47,43 @@ async function renderSampleImageBuffer({ title, subtitle, badgeColor = '#1E3A8A'
   return sharp(Buffer.from(svg)).jpeg({ quality: 90 }).toBuffer();
 }
 
+const DEFAULT_TENANT_ID = '00000000-0000-4000-8000-000000000001';
+
+async function ensureSuperAdminUser(client, demoPassHash) {
+  let supRes = await client.query(
+    "SELECT * FROM users WHERE email = 'super.admin@bcp-platform.in' OR (is_super_admin = true AND employee_code = 'EMP-SUPER') LIMIT 1"
+  );
+  let superUser = supRes.rows[0];
+  if (!superUser) {
+    const ins = await client.query(
+      `INSERT INTO users (
+        tenant_id, is_super_admin, employee_code, full_name, full_name_hi, email, phone, password_hash, sso_subject, preferred_language
+      ) VALUES (NULL, true, 'EMP-SUPER', 'Vikramaditya Sen', 'विक्रमादित्य सेन', 'super.admin@bcp-platform.in', '+91-9820000000', $1, 'super.admin@bcp-platform.in', 'en')
+      RETURNING *`,
+      [demoPassHash]
+    );
+    superUser = ins.rows[0];
+  }
+  const roleRes = await client.query(
+    "SELECT 1 FROM user_roles WHERE user_id = $1 AND role = 'SUPER_ADMIN' AND is_active = true",
+    [superUser.id]
+  );
+  if (roleRes.rows.length === 0) {
+    await client.query(
+      `INSERT INTO user_roles (user_id, role, scope_type, valid_from, valid_to)
+       VALUES ($1, 'SUPER_ADMIN', 'PLATFORM', CURRENT_DATE - INTERVAL '30 days', CURRENT_DATE + INTERVAL '365 days')`,
+      [superUser.id]
+    );
+  }
+  await client.query(
+    `INSERT INTO user_devices (user_id, device_fingerprint, device_name, platform, is_trusted, verified_at)
+     VALUES ($1, 'web-portal-trusted-device', 'Trusted Platform Console', 'WEB', true, NOW())
+     ON CONFLICT (user_id, device_fingerprint) DO NOTHING`,
+    [superUser.id]
+  );
+  return superUser;
+}
+
 export async function seedDatabase({ reset = false } = {}) {
   await runMigrations();
 
@@ -77,16 +114,29 @@ export async function seedDatabase({ reset = false } = {}) {
     }
   }
 
+  const demoPassHash = await bcrypt.hash('Demo@2026', 10);
+
   const existing = await pool.query('SELECT COUNT(*)::int AS cnt FROM regions');
   if (existing.rows[0].cnt > 0) {
-    console.log('[seed] Database already seeded; skipping.');
+    await withTransaction(async (client) => {
+      await ensureSuperAdminUser(client, demoPassHash);
+    });
+    console.log('[seed] Database already seeded; ensured SUPER_ADMIN exists.');
     return;
   }
 
   await fs.mkdir(env.sampleDir, { recursive: true });
-  const demoPassHash = await bcrypt.hash('Demo@2026', 10);
 
   await withTransaction(async (client) => {
+    // 0. Default Tenant & Platform Super Admin
+    await client.query(
+      `INSERT INTO tenants (id, code, name, name_hi, status, contact_email, notes)
+       VALUES ($1, 'DEMOBANK', 'Demo Bank (Default Tenant)', 'डेमो बैंक (डिफ़ॉल्ट टेनेंट)', 'ACTIVE', 'compliance@demobank.in', 'Seeded demonstration bank tenant')
+       ON CONFLICT (id) DO NOTHING`,
+      [DEFAULT_TENANT_ID]
+    );
+    await ensureSuperAdminUser(client, demoPassHash);
+
     // 1. Regions
     const regionsData = [
       { code: 'RO-WEST', name: 'Mumbai & Maharashtra West RO', nameHi: 'मुंबई एवं महाराष्ट्र पश्चिम क्षेत्रीय कार्यालय', state: 'Maharashtra' },
@@ -96,8 +146,8 @@ export async function seedDatabase({ reset = false } = {}) {
     const regionMap = {};
     for (const r of regionsData) {
       const res = await client.query(
-        'INSERT INTO regions (code, name, name_hi, state) VALUES ($1,$2,$3,$4) RETURNING *',
-        [r.code, r.name, r.nameHi, r.state]
+        'INSERT INTO regions (tenant_id, code, name, name_hi, state) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+        [DEFAULT_TENANT_ID, r.code, r.name, r.nameHi, r.state]
       );
       regionMap[r.code] = res.rows[0];
     }
@@ -194,9 +244,10 @@ export async function seedDatabase({ reset = false } = {}) {
     for (const b of branchesData) {
       const res = await client.query(
         `INSERT INTO branches (
-          code, name, name_hi, region_id, address, city, state, pincode, latitude, longitude, category, attributes
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+          tenant_id, code, name, name_hi, region_id, address, city, state, pincode, latitude, longitude, category, attributes
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
         [
+          DEFAULT_TENANT_ID,
           b.code,
           b.name,
           b.nameHi,
@@ -314,9 +365,9 @@ export async function seedDatabase({ reset = false } = {}) {
     const userMap = {};
     for (const u of usersData) {
       const uRes = await client.query(
-        `INSERT INTO users (employee_code, full_name, full_name_hi, email, phone, password_hash, sso_subject, preferred_language)
-         VALUES ($1,$2,$3,$4,$5,$6,$4,$7) RETURNING *`,
-        [u.emp, u.name, u.nameHi, u.email, u.phone, demoPassHash, u.lang]
+        `INSERT INTO users (tenant_id, is_super_admin, employee_code, full_name, full_name_hi, email, phone, password_hash, sso_subject, preferred_language)
+         VALUES ($1,false,$2,$3,$4,$5,$6,$7,$5,$8) RETURNING *`,
+        [DEFAULT_TENANT_ID, u.emp, u.name, u.nameHi, u.email, u.phone, demoPassHash, u.lang]
       );
       const user = uRes.rows[0];
       userMap[u.emp] = user;
@@ -346,9 +397,9 @@ export async function seedDatabase({ reset = false } = {}) {
     // 4. System Settings v1 (ACTIVE) + v2 (PENDING_APPROVAL)
     await client.query(
       `INSERT INTO system_settings_versions (
-        version_number, status, settings, change_summary, created_by, submitted_by, reviewed_by, review_comment, activated_at
-      ) VALUES (1, 'ACTIVE', $1, 'Baseline RBI compliance configuration v1', $2, $2, $3, 'Approved for FY26-27 baseline', NOW() - INTERVAL '60 days')`,
-      [JSON.stringify(DEFAULT_SYSTEM_SETTINGS), userMap['EMP-ADMIN'].id, userMap['EMP-HOAPP'].id]
+        tenant_id, version_number, status, settings, change_summary, created_by, submitted_by, reviewed_by, review_comment, activated_at
+      ) VALUES ($1, 1, 'ACTIVE', $2, 'Baseline RBI compliance configuration v1', $3, $3, $4, 'Approved for FY26-27 baseline', NOW() - INTERVAL '60 days')`,
+      [DEFAULT_TENANT_ID, JSON.stringify(DEFAULT_SYSTEM_SETTINGS), userMap['EMP-ADMIN'].id, userMap['EMP-HOAPP'].id]
     );
 
     const proposedSettings = {
@@ -360,9 +411,9 @@ export async function seedDatabase({ reset = false } = {}) {
     };
     await client.query(
       `INSERT INTO system_settings_versions (
-        version_number, status, settings, change_summary, created_by, submitted_by
-      ) VALUES (2, 'PENDING_APPROVAL', $1, 'Tighten geofence to 200m, RO SLA to 2 days, min photo 800x600', $2, $2)`,
-      [JSON.stringify(proposedSettings), userMap['EMP-ADMIN'].id]
+        tenant_id, version_number, status, settings, change_summary, created_by, submitted_by
+      ) VALUES ($1, 2, 'PENDING_APPROVAL', $2, 'Tighten geofence to 200m, RO SLA to 2 days, min photo 800x600', $3, $3)`,
+      [DEFAULT_TENANT_ID, JSON.stringify(proposedSettings), userMap['EMP-ADMIN'].id]
     );
 
     // 5. Generate sample photos for parameter guidance
@@ -529,18 +580,19 @@ export async function seedDatabase({ reset = false } = {}) {
     const paramMap = {};
     for (const pd of paramDefs) {
       const pIns = await client.query(
-        'INSERT INTO parameters (code, category, category_hi, created_by) VALUES ($1,$2,$3,$4) RETURNING *',
-        [pd.code, pd.category, pd.categoryHi, userMap['EMP-HOSUP'].id]
+        'INSERT INTO parameters (tenant_id, code, category, category_hi, created_by) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+        [DEFAULT_TENANT_ID, pd.code, pd.category, pd.categoryHi, userMap['EMP-HOSUP'].id]
       );
       const param = pIns.rows[0];
       const pvIns = await client.query(
         `INSERT INTO parameter_versions (
-          parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
+          tenant_id, parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
           guidance_text, guidance_text_hi, sample_photo_url, is_critical, weight,
           refresh_period_days, fields_schema, applicability_rules, created_by, submitted_by, reviewed_by, review_comment, activated_at
-        ) VALUES ($1, 1, 'ACTIVE', $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,'Approved initial RBI baseline', NOW() - INTERVAL '60 days')
+        ) VALUES ($1, $2, 1, 'ACTIVE', $3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15,'Approved initial RBI baseline', NOW() - INTERVAL '60 days')
         RETURNING *`,
         [
+          DEFAULT_TENANT_ID,
           param.id,
           pd.title,
           pd.titleHi,
@@ -568,23 +620,24 @@ export async function seedDatabase({ reset = false } = {}) {
 
     // 7. Create 1 Pending Approval Parameter (RBI-CYBER-07) for HO Approver Workbench
     const cyberParam = await client.query(
-      "INSERT INTO parameters (code, category, category_hi, created_by) VALUES ('RBI-CYBER-07', 'IT & Cyber Hygiene', 'आईटी एवं साइबर सुरक्षा', $1) RETURNING *",
-      [userMap['EMP-HOSUP'].id]
+      "INSERT INTO parameters (tenant_id, code, category, category_hi, created_by) VALUES ($1, 'RBI-CYBER-07', 'IT & Cyber Hygiene', 'आईटी एवं साइबर सुरक्षा', $2) RETURNING *",
+      [DEFAULT_TENANT_ID, userMap['EMP-HOSUP'].id]
     );
     await client.query(
       `INSERT INTO parameter_versions (
-        parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
+        tenant_id, parameter_id, version_number, status, title, title_hi, rbi_circular_ref,
         guidance_text, is_critical, weight, refresh_period_days, fields_schema, applicability_rules,
         require_reverify_on_activate, created_by, submitted_by
       ) VALUES (
-        $1, 1, 'PENDING_APPROVAL',
+        $1, $2, 1, 'PENDING_APPROVAL',
         'Teller Terminal Auto-Lock & Clean Desk Control',
         'टेलर टर्मिनल ऑटो-लॉक एवं क्लीन डेस्क नियंत्रण',
         'RBI/DBS/2025-26/Cyber-Control §7',
         'Verify teller terminals lock within 120 seconds of inactivity and no customer PII documents remain unattended.',
-        true, 15, 60, $2, '{"combinator":"all","rules":[]}'::jsonb, true, $3, $3
+        true, 15, 60, $3, '{"combinator":"all","rules":[]}'::jsonb, true, $4, $4
       )`,
       [
+        DEFAULT_TENANT_ID,
         cyberParam.rows[0].id,
         JSON.stringify([
           { key: 'desk_photo', label: 'Teller Bay Clean Desk Photo', type: 'PHOTO', required: true },
@@ -633,17 +686,18 @@ export async function seedDatabase({ reset = false } = {}) {
         const decTime = new Date(subTime.getTime() + 12 * 3600000);
         const rvPrior = await client.query(
           `INSERT INTO record_versions (
-            record_id, parameter_version_id, version_number, response_type, field_responses,
+            tenant_id, record_id, parameter_version_id, version_number, response_type, field_responses,
             submitted_by, submitted_at, submission_source, capture_latitude, capture_longitude
-          ) VALUES ($1,$2,$3,'COMPLIANT','{"note":"Prior attempt"}'::jsonb,$4,$5,'MOBILE',$6,$7)
+          ) VALUES ($1,$2,$3,$4,'COMPLIANT','{"note":"Prior attempt"}'::jsonb,$5,$6,'MOBILE',$7,$8)
           RETURNING *`,
-          [rec.id, rec.current_parameter_version_id, verNum, userMap[submittedByEmp].id, subTime.toISOString(), branch.latitude, branch.longitude]
+          [rec.tenant_id, rec.id, rec.current_parameter_version_id, verNum, userMap[submittedByEmp].id, subTime.toISOString(), branch.latitude, branch.longitude]
         );
         await client.query(
           `INSERT INTO record_decisions (
-            record_id, record_version_id, actor_id, actor_role, decision_type, reason_code, comment, resulting_status, decided_at
-          ) VALUES ($1,$2,$3,'RO_CHECKER','RETURN','BLURRY_IMAGE',$4,'RETURNED_TO_BRANCH',$5)`,
+            tenant_id, record_id, record_version_id, actor_id, actor_role, decision_type, reason_code, comment, resulting_status, decided_at
+          ) VALUES ($1,$2,$3,$4,'RO_CHECKER','RETURN','BLURRY_IMAGE',$5,'RETURNED_TO_BRANCH',$6)`,
           [
+            rec.tenant_id,
             rec.id,
             rvPrior.rows[0].id,
             userMap[checkerEmp].id,
@@ -667,12 +721,13 @@ export async function seedDatabase({ reset = false } = {}) {
 
       const rvRes = await client.query(
         `INSERT INTO record_versions (
-          record_id, parameter_version_id, version_number, response_type, field_responses,
+          tenant_id, record_id, parameter_version_id, version_number, response_type, field_responses,
           na_reason, action_plan, target_date, submitted_by, submitted_at, submission_source,
           client_captured_at, capture_latitude, capture_longitude, capture_accuracy_m
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'WEB',$10,$11,$12,12.5)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'WEB',$11,$12,$13,12.5)
         RETURNING *`,
         [
+          rec.tenant_id,
           rec.id,
           rec.current_parameter_version_id,
           verNum,
@@ -733,9 +788,10 @@ export async function seedDatabase({ reset = false } = {}) {
 
         await client.query(
           `INSERT INTO record_decisions (
-            record_id, record_version_id, actor_id, actor_role, decision_type, reason_code, comment, resulting_status, decided_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+            tenant_id, record_id, record_version_id, actor_id, actor_role, decision_type, reason_code, comment, resulting_status, decided_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
           [
+            rec.tenant_id,
             rec.id,
             version.id,
             userMap[checkerEmp].id,
@@ -942,25 +998,26 @@ export async function seedDatabase({ reset = false } = {}) {
 
     // 9. Auditor Assignments, Closed Visit with Frozen Serious Observation
     const assign1 = await client.query(
-      `INSERT INTO auditor_assignments (branch_id, auditor_user_id, valid_from, valid_to, is_active, assigned_by)
-       VALUES ($1, $2, CURRENT_DATE - INTERVAL '15 days', CURRENT_DATE + INTERVAL '90 days', true, $3)
+      `INSERT INTO auditor_assignments (tenant_id, branch_id, auditor_user_id, valid_from, valid_to, is_active, assigned_by)
+       VALUES ($1, $2, $3, CURRENT_DATE - INTERVAL '15 days', CURRENT_DATE + INTERVAL '90 days', true, $4)
        RETURNING *`,
-      [branchMap['BR001'].id, userMap['EMP-AUD01'].id, userMap['EMP-HOSUP'].id]
+      [DEFAULT_TENANT_ID, branchMap['BR001'].id, userMap['EMP-AUD01'].id, userMap['EMP-HOSUP'].id]
     );
     await client.query(
-      `INSERT INTO auditor_assignments (branch_id, auditor_user_id, valid_from, valid_to, is_active, assigned_by)
-       VALUES ($1, $2, CURRENT_DATE - INTERVAL '15 days', CURRENT_DATE + INTERVAL '90 days', true, $3)`,
-      [branchMap['BR002'].id, userMap['EMP-AUD01'].id, userMap['EMP-HOSUP'].id]
+      `INSERT INTO auditor_assignments (tenant_id, branch_id, auditor_user_id, valid_from, valid_to, is_active, assigned_by)
+       VALUES ($1, $2, $3, CURRENT_DATE - INTERVAL '15 days', CURRENT_DATE + INTERVAL '90 days', true, $4)`,
+      [DEFAULT_TENANT_ID, branchMap['BR002'].id, userMap['EMP-AUD01'].id, userMap['EMP-HOSUP'].id]
     );
 
     const visit1 = await client.query(
       `INSERT INTO auditor_visits (
-        branch_id, auditor_user_id, assignment_id, status, start_latitude, start_longitude, start_distance_m,
+        tenant_id, branch_id, auditor_user_id, assignment_id, status, start_latitude, start_longitude, start_distance_m,
         started_at, closed_at, closing_summary, close_otp_verified
-      ) VALUES ($1,$2,$3,'CLOSED',$4,$5,18.4, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days' + INTERVAL '4 hours',
+      ) VALUES ($1,$2,$3,$4,'CLOSED',$5,$6,18.4, NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days' + INTERVAL '4 hours',
         'Completed surprise physical inspection of cash vault, KYC display, and locker records.', true)
       RETURNING *`,
       [
+        DEFAULT_TENANT_ID,
         branchMap['BR001'].id,
         userMap['EMP-AUD01'].id,
         assign1.rows[0].id,
@@ -980,30 +1037,31 @@ export async function seedDatabase({ reset = false } = {}) {
 
     const obs1Res = await client.query(
       `INSERT INTO auditor_observations (
-        visit_id, branch_id, record_id, auditor_user_id, severity, title, description, is_frozen, ho_decision, created_at
+        tenant_id, visit_id, branch_id, record_id, auditor_user_id, severity, title, description, is_frozen, ho_decision, created_at
       ) VALUES (
-        $1, $2, $3, $4, 'SERIOUS',
+        $1, $2, $3, $4, $5, 'SERIOUS',
         'Locker Room Emergency Exit Partially Obstructed',
         'During physical inspection, archive cartons were stacked near the secondary emergency exit of the locker room.',
         true, 'PENDING', NOW() - INTERVAL '10 days'
       )
       RETURNING id`,
-      [visit1.rows[0].id, branchMap['BR001'].id, lockRecRes.rows[0].id, userMap['EMP-AUD01'].id]
+      [DEFAULT_TENANT_ID, visit1.rows[0].id, branchMap['BR001'].id, lockRecRes.rows[0].id, userMap['EMP-AUD01'].id]
     );
 
     const obs2Res = await client.query(
       `INSERT INTO auditor_observations (
-        visit_id, branch_id, record_id, auditor_user_id, severity, title, description, is_frozen, ho_decision,
+        tenant_id, visit_id, branch_id, record_id, auditor_user_id, severity, title, description, is_frozen, ho_decision,
         ho_decided_by, ho_decision_comment, ho_decided_at, created_at
       ) VALUES (
-        $1, $2, $3, $4, 'LOW',
+        $1, $2, $3, $4, $5, 'LOW',
         'KYC Brochure Rack Replenishment Needed',
         'Bilingual printed KYC leaflets were low in the customer waiting lounge.',
-        true, 'NOTED', $5, 'Branch instructed to restock leaflets from regional stationery store.', NOW() - INTERVAL '8 days',
+        true, 'NOTED', $6, 'Branch instructed to restock leaflets from regional stationery store.', NOW() - INTERVAL '8 days',
         NOW() - INTERVAL '10 days'
       )
       RETURNING id`,
       [
+        DEFAULT_TENANT_ID,
         visit1.rows[0].id,
         branchMap['BR001'].id,
         kycRecRes.rows[0].id,
@@ -1023,6 +1081,7 @@ export async function seedDatabase({ reset = false } = {}) {
     // 10. Seed sample notifications
     await createNotification(client, {
       userId: userMap['EMP-BR001'].id,
+      tenantId: DEFAULT_TENANT_ID,
       eventType: 'RETURNED',
       title: 'Action Required: BR001-RBI-ATM-04 Returned',
       titleHi: 'कार्रवाई आवश्यक: BR001-RBI-ATM-04 वापस किया गया',
@@ -1033,6 +1092,7 @@ export async function seedDatabase({ reset = false } = {}) {
 
     await createNotification(client, {
       userId: userMap['EMP-HOSUP'].id,
+      tenantId: DEFAULT_TENANT_ID,
       eventType: 'SERIOUS_OBSERVATION',
       title: 'SERIOUS Audit Observation Escalated: BR001',
       titleHi: 'गंभीर ऑडिट अवलोकन: BR001',
@@ -1042,6 +1102,7 @@ export async function seedDatabase({ reset = false } = {}) {
     });
 
     await writeAuditLog(client, {
+      tenantId: DEFAULT_TENANT_ID,
       actorUserId: userMap['EMP-ADMIN'].id,
       actorRole: 'SYSTEM_ADMIN',
       action: 'SYSTEM_SEED_COMPLETED',
@@ -1050,7 +1111,7 @@ export async function seedDatabase({ reset = false } = {}) {
     });
   });
 
-  await createOrUpdateDailyAnchor();
+  await createOrUpdateDailyAnchor(undefined, DEFAULT_TENANT_ID);
   console.log('[seed] Realistic bank compliance demo dataset seeded successfully!');
 }
 
