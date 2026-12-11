@@ -90,6 +90,59 @@ router.post(
   })
 );
 
+router.patch(
+  '/regions/:id',
+  requireAuth,
+  requireTenantContext,
+  requireRoles('SYSTEM_ADMIN', 'HO_SUPERVISOR'),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      code: z.string().min(2).max(32).optional(),
+      name: z.string().min(2).max(150).optional(),
+      nameHi: z.string().max(150).optional(),
+      state: z.string().max(100).optional(),
+    });
+    const body = schema.parse(req.body);
+
+    const out = await withTransaction(async (client) => {
+      const upd = await client.query(
+        `UPDATE regions
+         SET code = COALESCE($2, code),
+             name = COALESCE($3, name),
+             name_hi = COALESCE($4, name_hi),
+             state = COALESCE($5, state)
+         WHERE id = $1 AND tenant_id = $6::uuid
+         RETURNING *`,
+        [
+          req.params.id,
+          body.code ? body.code.toUpperCase().trim() : null,
+          body.name ? body.name.trim() : null,
+          body.nameHi !== undefined ? body.nameHi.trim() : null,
+          body.state !== undefined ? body.state.trim() : null,
+          req.auth.tenantId,
+        ]
+      );
+      if (!upd.rows[0]) throw new AppError(404, 'Region / RO not found in tenant', 'NOT_FOUND');
+
+      await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
+        actorUserId: req.auth.user.id,
+        actorRole: req.auth.activeRole,
+        action: 'REGION_UPDATED',
+        entityType: 'regions',
+        entityId: upd.rows[0].id,
+        regionId: upd.rows[0].id,
+        ipAddress: req.ip,
+        payload: body,
+      });
+
+      return { region: upd.rows[0] };
+    });
+
+    res.json(out);
+  })
+);
+
 router.get(
   '/branches',
   requireAuth,
@@ -186,6 +239,115 @@ router.post(
     });
 
     res.status(201).json(out);
+  })
+);
+
+router.patch(
+  '/branches/:id',
+  requireAuth,
+  requireTenantContext,
+  requireRoles('SYSTEM_ADMIN', 'HO_SUPERVISOR'),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      code: z.string().min(2).max(32).optional(),
+      name: z.string().min(2).max(200).optional(),
+      nameHi: z.string().max(200).optional(),
+      regionId: z.string().uuid().optional(),
+      address: z.string().optional(),
+      city: z.string().max(100).optional(),
+      state: z.string().max(100).optional(),
+      pincode: z.string().max(12).optional(),
+      latitude: z.number().optional(),
+      longitude: z.number().optional(),
+      category: z.enum(['METRO', 'URBAN', 'SEMI_URBAN', 'RURAL']).optional(),
+      attributes: z.record(z.any()).optional(),
+      isActive: z.boolean().optional(),
+    });
+    const body = schema.parse(req.body);
+
+    const out = await withTransaction(async (client) => {
+      let regionCode = null;
+      if (body.regionId) {
+        const regCheck = await client.query(
+          'SELECT id, code FROM regions WHERE id = $1 AND tenant_id = $2::uuid',
+          [body.regionId, req.auth.tenantId]
+        );
+        if (!regCheck.rows[0]) {
+          throw new AppError(404, 'Region not found in active tenant', 'NOT_FOUND');
+        }
+        regionCode = regCheck.rows[0].code;
+      }
+
+      const upd = await client.query(
+        `UPDATE branches
+         SET code = COALESCE($2, code),
+             name = COALESCE($3, name),
+             name_hi = COALESCE($4, name_hi),
+             region_id = COALESCE($5, region_id),
+             address = COALESCE($6, address),
+             city = COALESCE($7, city),
+             state = COALESCE($8, state),
+             pincode = COALESCE($9, pincode),
+             latitude = COALESCE($10, latitude),
+             longitude = COALESCE($11, longitude),
+             category = COALESCE($12, category),
+             attributes = COALESCE($13, attributes),
+             is_active = COALESCE($14, is_active),
+             updated_at = NOW()
+         WHERE id = $1 AND tenant_id = $15::uuid
+         RETURNING *`,
+        [
+          req.params.id,
+          body.code ? body.code.toUpperCase().trim() : null,
+          body.name ? body.name.trim() : null,
+          body.nameHi !== undefined ? body.nameHi.trim() : null,
+          body.regionId ?? null,
+          body.address !== undefined ? body.address : null,
+          body.city !== undefined ? body.city : null,
+          body.state !== undefined ? body.state : null,
+          body.pincode !== undefined ? body.pincode : null,
+          body.latitude ?? null,
+          body.longitude ?? null,
+          body.category ?? null,
+          body.attributes ? JSON.stringify(body.attributes) : null,
+          body.isActive ?? null,
+          req.auth.tenantId,
+        ]
+      );
+      const branch = upd.rows[0];
+      if (!branch) throw new AppError(404, 'Branch not found in active tenant', 'NOT_FOUND');
+
+      if (!regionCode) {
+        const rRes = await client.query('SELECT code FROM regions WHERE id = $1', [branch.region_id]);
+        regionCode = rRes.rows[0]?.code;
+      }
+
+      let sync = { createdCount: 0 };
+      if (body.regionId || body.category || body.attributes || body.isActive === true) {
+        sync = await syncRegisterForBranch(client, {
+          branch: { ...branch, region_code: regionCode },
+          actorUserId: req.auth.user.id,
+          actorRole: req.auth.activeRole,
+        });
+      }
+
+      await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
+        actorUserId: req.auth.user.id,
+        actorRole: req.auth.activeRole,
+        action: 'BRANCH_UPDATED',
+        entityType: 'branches',
+        entityId: branch.id,
+        branchId: branch.id,
+        regionId: branch.region_id,
+        ipAddress: req.ip,
+        payload: { updatedFields: Object.keys(body), sync },
+      });
+
+      return { branch, sync };
+    });
+
+    res.json(out);
   })
 );
 
@@ -427,6 +589,63 @@ router.post(
     });
 
     res.status(201).json(out);
+  })
+);
+
+router.patch(
+  '/users/:id',
+  requireAuth,
+  requireTenantContext,
+  requireRoles('SYSTEM_ADMIN'),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      employeeCode: z.string().min(2).max(50).optional(),
+      fullName: z.string().min(2).max(150).optional(),
+      fullNameHi: z.string().max(150).optional(),
+      email: z.string().email().optional(),
+      phone: z.string().max(24).optional(),
+    });
+    const body = schema.parse(req.body);
+
+    const out = await withTransaction(async (client) => {
+      const upd = await client.query(
+        `UPDATE users
+         SET employee_code = COALESCE($2, employee_code),
+             full_name = COALESCE($3, full_name),
+             full_name_hi = COALESCE($4, full_name_hi),
+             email = COALESCE($5, email),
+             sso_subject = COALESCE($5, sso_subject),
+             phone = COALESCE($6, phone),
+             updated_at = NOW()
+         WHERE id = $1 AND tenant_id = $7::uuid
+         RETURNING *`,
+        [
+          req.params.id,
+          body.employeeCode ? body.employeeCode.toUpperCase().trim() : null,
+          body.fullName ? body.fullName.trim() : null,
+          body.fullNameHi !== undefined ? body.fullNameHi.trim() : null,
+          body.email ? body.email.toLowerCase().trim() : null,
+          body.phone !== undefined ? body.phone.trim() : null,
+          req.auth.tenantId,
+        ]
+      );
+      if (!upd.rows[0]) throw new AppError(404, 'User not found in tenant', 'NOT_FOUND');
+
+      await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
+        actorUserId: req.auth.user.id,
+        actorRole: req.auth.activeRole,
+        action: 'USER_UPDATED',
+        entityType: 'users',
+        entityId: upd.rows[0].id,
+        ipAddress: req.ip,
+        payload: { updatedFields: Object.keys(body) },
+      });
+
+      return { user: upd.rows[0] };
+    });
+
+    res.json(out);
   })
 );
 
