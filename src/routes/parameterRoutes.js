@@ -459,8 +459,8 @@ router.post(
         tenantId: v.tenant_id,
         roles: ['BRANCH_USER', 'RO_CHECKER', 'HO_SUPERVISOR'],
         eventType: 'PARAMETER_ACTIVATED',
-        title: `RBI Parameter Activated: ${v.parameter_code} v${v.version_number}`,
-        titleHi: `आरबीआई पैरामीटर सक्रिय: ${v.parameter_code} v${v.version_number}`,
+        title: `Parameter Activated: ${v.parameter_code} v${v.version_number}`,
+        titleHi: `पैरामीटर सक्रिय: ${v.parameter_code} v${v.version_number}`,
         message: `${v.title} is now active. Auto-synced ${syncSummary.createdCount} new register records.`,
         messageHi: `${v.title} अब सक्रिय है। ${syncSummary.createdCount} नए रिकॉर्ड बनाए गए।`,
         severity: 'INFO',
@@ -543,7 +543,7 @@ router.get(
     );
 
     const wb = new ExcelJS.Workbook();
-    const ws = wb.addWorksheet('RBI Parameter Master');
+    const ws = wb.addWorksheet('Parameter Master');
     ws.addRow([
       'code',
       'category',
@@ -580,7 +580,7 @@ router.get(
 
     const buf = Buffer.from(await wb.xlsx.writeBuffer());
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', 'attachment; filename="rbi-parameter-master.xlsx"');
+    res.setHeader('Content-Disposition', 'attachment; filename="parameter-master.xlsx"');
     res.send(buf);
   })
 );

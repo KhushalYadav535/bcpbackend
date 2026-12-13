@@ -24,7 +24,7 @@ export async function renderSampleImageBuffer({ title, subtitle, badgeColor = '#
     <rect x="80" y="220" width="800" height="250" rx="16" fill="#F1F5F9" stroke="#94A3B8" stroke-dasharray="10 6" stroke-width="2"/>
     <circle cx="200" cy="345" r="56" fill="#DBEAFE"/>
     <path d="M180 345 L196 361 L224 328" stroke="#1D4ED8" stroke-width="8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-    <text x="290" y="335" font-family="Arial, sans-serif" font-size="24" font-weight="bold" fill="#0F172A">RBI Branch Inspection Reference</text>
+    <text x="290" y="335" font-family="Arial, sans-serif" font-size="24" font-weight="bold" fill="#0F172A">Branch Inspection Reference</text>
     <text x="290" y="374" font-family="Arial, sans-serif" font-size="18" fill="#475569">Clear unobstructed frame • Readable signage • Branch seal visible</text>
     ${
       safeStamp
@@ -40,12 +40,12 @@ export async function renderSampleImageBuffer({ title, subtitle, badgeColor = '#
 export async function ensureSampleImages() {
   await fs.mkdir(env.sampleDir, { recursive: true });
   const sampleSpecs = [
-    { file: 'sample-kyc.jpg', title: 'KYC & AML Notice Board', subtitle: 'Bilingual RBI KYC display at entrance counter', color: '#1E3A8A' },
+    { file: 'sample-kyc.jpg', title: 'KYC & AML Notice Board', subtitle: 'Bilingual KYC display at entrance counter', color: '#1E3A8A' },
     { file: 'sample-vault.jpg', title: 'Cash Vault Dual-Custody', subtitle: 'Biometric lock & dual-key register verification', color: '#0F766E' },
     { file: 'sample-locker.jpg', title: 'Safe Deposit Locker Room', subtitle: 'Smoke detector & locker register inspection', color: '#4338CA' },
     { file: 'sample-atm.jpg', title: 'On-Site ATM Security', subtitle: 'Pin-pad anti-skimming & active CCTV view', color: '#0369A1' },
     { file: 'sample-fire.jpg', title: 'Fire Extinguisher Gauge', subtitle: 'Green pressure zone & current refill tag', color: '#B45309' },
-    { file: 'sample-grievance.jpg', title: 'Ombudsman Grievance Display', subtitle: 'RBI Integrated Ombudsman Scheme toll-free signage', color: '#1D4ED8' },
+    { file: 'sample-grievance.jpg', title: 'Ombudsman Grievance Display', subtitle: 'Integrated Ombudsman Scheme toll-free signage', color: '#1D4ED8' },
   ];
 
   for (const sp of sampleSpecs) {

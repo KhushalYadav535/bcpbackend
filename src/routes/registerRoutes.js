@@ -93,7 +93,7 @@ export async function listRegistersHandler(req, res) {
     );
   }
 
-  const limit = Math.min(Math.max(Number(req.query.limit || 100), 1), 300);
+  const limit = Math.min(Math.max(Number(req.query.limit || 500), 1), 1000);
   const offset = decodeCursor(req.query.cursor) ?? 0;
 
   params.push(req.auth.user.id);
