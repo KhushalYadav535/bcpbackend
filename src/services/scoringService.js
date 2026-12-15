@@ -266,25 +266,178 @@ export async function computeScopeDashboardScores({
     params
   );
 
-  // Compute branch scores concurrently across pool
-  const scoresList = await Promise.all(
-    branchesRes.rows.map((b) => computeBranchScore(b.id, asOf, b.tenant_id))
-  );
-
   const effectiveTenantId = tenantId || branchesRes.rows[0]?.tenant_id || null;
-  const { versionNumber: fallbackConfigVersion, settings } = await getSettingsAsOf(
+  const { versionNumber: configVersion, settings } = await getSettingsAsOf(
     asOf,
     effectiveTenantId
   );
+  const pointsMap = settings.scorePoints || DEFAULT_SYSTEM_SETTINGS.scorePoints;
+  const ptsCompliant = Number(pointsMap.COMPLIANT ?? 100);
+  const ptsObs = Number(pointsMap.ACCEPTED_WITH_OBSERVATION ?? 80);
+  const ptsNonComp = Number(pointsMap.NON_COMPLIANT ?? 0);
+
+  // Single SQL aggregate across all scoped branches (replaces N+1 per-branch queries)
+  const scopedIds = branchesRes.rows.map((b) => b.id);
+  const aggRows =
+    scopedIds.length === 0
+      ? []
+      : (
+        await query(
+          `WITH latest_dec AS (
+               SELECT DISTINCT ON (rd.record_id) rd.record_id, rd.resulting_status
+               FROM record_decisions rd
+               WHERE rd.decided_at <= $2::timestamptz
+                 AND ($3::uuid IS NULL OR rd.tenant_id = $3::uuid)
+               ORDER BY rd.record_id, rd.decided_at DESC
+             ),
+             last_acc AS (
+               SELECT DISTINCT ON (rd.record_id) rd.record_id, rd.resulting_status, rv.response_type
+               FROM record_decisions rd
+               JOIN record_versions rv ON rv.id = rd.record_version_id
+               WHERE rd.decided_at <= $2::timestamptz
+                 AND rd.resulting_status IN ('ACCEPTED', 'ACCEPTED_WITH_OBSERVATION')
+                 AND ($3::uuid IS NULL OR rd.tenant_id = $3::uuid)
+               ORDER BY rd.record_id, rd.decided_at DESC
+             )
+             SELECT cr.branch_id,
+                    COALESCE(p.category, 'General') AS category,
+                    COUNT(*)::int AS total_count,
+                    COUNT(*) FILTER (
+                      WHERE ld.resulting_status = 'WITHDRAWN' OR la.record_id IS NULL
+                    )::int AS unaccepted_count,
+                    COUNT(*) FILTER (
+                      WHERE COALESCE(ld.resulting_status, '') <> 'WITHDRAWN' AND la.record_id IS NOT NULL
+                    )::int AS accepted_count,
+                    COUNT(*) FILTER (
+                      WHERE COALESCE(ld.resulting_status, '') <> 'WITHDRAWN'
+                        AND la.record_id IS NOT NULL
+                        AND la.response_type = 'NOT_APPLICABLE'
+                    )::int AS na_count,
+                    COUNT(*) FILTER (
+                      WHERE COALESCE(ld.resulting_status, '') <> 'WITHDRAWN'
+                        AND la.record_id IS NOT NULL
+                        AND la.response_type = 'NON_COMPLIANT'
+                    )::int AS nc_count,
+                    COUNT(*) FILTER (
+                      WHERE pv.is_critical = true AND (
+                        ld.resulting_status = 'WITHDRAWN'
+                        OR la.record_id IS NULL
+                        OR la.response_type = 'NON_COMPLIANT'
+                      )
+                    )::int AS critical_gap_count,
+                    COALESCE(SUM(
+                      CASE
+                        WHEN COALESCE(ld.resulting_status, '') = 'WITHDRAWN' OR la.record_id IS NULL THEN 0
+                        WHEN la.response_type = 'NOT_APPLICABLE' THEN 0
+                        WHEN la.response_type = 'NON_COMPLIANT' THEN $4::numeric * COALESCE(pv.weight, 10)
+                        WHEN la.resulting_status = 'ACCEPTED_WITH_OBSERVATION' THEN $5::numeric * COALESCE(pv.weight, 10)
+                        ELSE $6::numeric * COALESCE(pv.weight, 10)
+                      END
+                    ), 0)::float8 AS weighted_points,
+                    COALESCE(SUM(
+                      CASE
+                        WHEN COALESCE(ld.resulting_status, '') = 'WITHDRAWN' OR la.record_id IS NULL THEN 0
+                        WHEN la.response_type = 'NOT_APPLICABLE' THEN 0
+                        ELSE COALESCE(pv.weight, 10)
+                      END
+                    ), 0)::float8 AS total_weight
+             FROM compliance_records cr
+             JOIN parameters p ON p.id = cr.parameter_id
+             JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
+             LEFT JOIN latest_dec ld ON ld.record_id = cr.id
+             LEFT JOIN last_acc la ON la.record_id = cr.id
+             WHERE cr.branch_id = ANY($1::uuid[])
+               AND cr.created_at <= $2::timestamptz
+             GROUP BY cr.branch_id, COALESCE(p.category, 'General')`,
+          [scopedIds, asOf, effectiveTenantId, ptsNonComp, ptsObs, ptsCompliant]
+        )
+      ).rows;
+
+  const branchAggMap = new Map();
+  for (const row of aggRows) {
+    if (!branchAggMap.has(row.branch_id)) branchAggMap.set(row.branch_id, []);
+    branchAggMap.get(row.branch_id).push(row);
+  }
 
   const branchScores = [];
-  let configVersion = fallbackConfigVersion;
   const catAcc = {};
   const regAcc = {};
 
-  branchesRes.rows.forEach((b, idx) => {
-    const s = scoresList[idx];
-    configVersion = s.scoringConfigVersion;
+  branchesRes.rows.forEach((b) => {
+    const rowsForBranch = branchAggMap.get(b.id) || [];
+    let weightedPoints = 0;
+    let totalWeight = 0;
+    let acceptedCount = 0;
+    let notApplicableCount = 0;
+    let nonCompliantAcceptedCount = 0;
+    let unacceptedCount = 0;
+    let criticalGapCount = 0;
+    let totalApplicable = 0;
+    const categories = [];
+
+    for (const r of rowsForBranch) {
+      weightedPoints += Number(r.weighted_points || 0);
+      totalWeight += Number(r.total_weight || 0);
+      acceptedCount += r.accepted_count;
+      notApplicableCount += r.na_count;
+      nonCompliantAcceptedCount += r.nc_count;
+      unacceptedCount += r.unaccepted_count;
+      criticalGapCount += r.critical_gap_count;
+      totalApplicable += r.total_count;
+
+      categories.push({
+        category: r.category,
+        score:
+          r.total_weight > 0
+            ? Math.round((Number(r.weighted_points) / Number(r.total_weight)) * 10000) / 100
+            : 0,
+        weightedPoints: Number(r.weighted_points || 0),
+        totalWeight: Number(r.total_weight || 0),
+        acceptedCount: r.accepted_count,
+        totalCount: r.total_count,
+      });
+
+      if (!catAcc[r.category]) {
+        catAcc[r.category] = {
+          category: r.category,
+          weightedPoints: 0,
+          totalWeight: 0,
+          accepted: 0,
+          total: 0,
+        };
+      }
+      catAcc[r.category].weightedPoints += Number(r.weighted_points || 0);
+      catAcc[r.category].totalWeight += Number(r.total_weight || 0);
+      catAcc[r.category].accepted += r.accepted_count;
+      catAcc[r.category].total += r.total_count;
+    }
+
+    const score =
+      totalWeight > 0 ? Math.round((weightedPoints / totalWeight) * 10000) / 100 : 0;
+    const gradeInfo = computeGrade(
+      score,
+      settings.gradeBands,
+      criticalGapCount > 0,
+      settings.criticalGradeCap
+    );
+
+    const s = {
+      branchId: b.id,
+      asOf,
+      scoringConfigVersion: configVersion,
+      score,
+      grade: gradeInfo.grade,
+      rawGrade: gradeInfo.rawGrade,
+      cappedByCriticalGap: gradeInfo.cappedByCriticalGap,
+      criticalGapCount,
+      criticalGaps: [],
+      totalApplicable,
+      acceptedCount,
+      notApplicableCount,
+      nonCompliantAcceptedCount,
+      unacceptedCount,
+      categories,
+    };
     branchScores.push({ ...b, ...s });
 
     if (!regAcc[b.region_id]) {
@@ -298,22 +451,6 @@ export async function computeScopeDashboardScores({
     }
     regAcc[b.region_id].scores.push(s.score);
     if (s.criticalGapCount > 0) regAcc[b.region_id].criticalGapBranches += 1;
-
-    for (const c of s.categories) {
-      if (!catAcc[c.category]) {
-        catAcc[c.category] = {
-          category: c.category,
-          weightedPoints: 0,
-          totalWeight: 0,
-          accepted: 0,
-          total: 0,
-        };
-      }
-      catAcc[c.category].weightedPoints += c.weightedPoints || 0;
-      catAcc[c.category].totalWeight += c.totalWeight || 0;
-      catAcc[c.category].accepted += c.acceptedCount;
-      catAcc[c.category].total += c.totalCount;
-    }
   });
 
   const regions = Object.values(regAcc).map((r) => {
@@ -334,8 +471,8 @@ export async function computeScopeDashboardScores({
   const bankScore =
     branchScores.length > 0
       ? Math.round(
-          (branchScores.reduce((acc, b) => acc + b.score, 0) / branchScores.length) * 100
-        ) / 100
+        (branchScores.reduce((acc, b) => acc + b.score, 0) / branchScores.length) * 100
+      ) / 100
       : 0;
 
   // Apply the exact same critical-gap grade cap rule consistently at bank/scope level

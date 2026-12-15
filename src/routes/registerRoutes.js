@@ -197,6 +197,145 @@ export async function listRegistersHandler(req, res) {
   });
 }
 
+router.get(
+  '/hierarchy',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const filterParams = [];
+    const scope = buildBranchScopeClause(req.auth, 'b', filterParams);
+    const conds = [scope.clause, 'b.is_active = true'];
+    const summaryFilterParams = [...filterParams];
+    const summaryConds = [...conds];
+
+    if (req.query.status) {
+      filterParams.push(req.query.status);
+      conds.push(`cr.lifecycle_status = $${filterParams.length}`);
+    }
+    if (req.query.category) {
+      filterParams.push(req.query.category);
+      conds.push(`p.category = $${filterParams.length}`);
+    }
+    if (req.query.actor) {
+      if (req.query.actor === 'BRANCH') {
+        conds.push("(cr.lifecycle_status IN ('NOT_CAPTURED', 'RETURNED_TO_BRANCH') OR cr.due_for_refresh = true)");
+      } else if (req.query.actor === 'RO') {
+        conds.push("cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO')");
+      } else if (req.query.actor === 'HO') {
+        conds.push('(cr.return_count_90d >= 3 OR cr.ro_sla_breached = true)');
+      }
+    }
+
+    const regionsRes = await query(
+      `SELECT r.id, r.code, r.name, r.name_hi,
+              COUNT(DISTINCT b.id)::int AS "branchCount",
+              COUNT(cr.id)::int AS total,
+              COUNT(cr.id) FILTER (WHERE cr.lifecycle_status = 'NOT_CAPTURED')::int AS "notCapCnt",
+              COUNT(cr.id) FILTER (WHERE cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO'))::int AS "pendingRoCnt",
+              COUNT(cr.id) FILTER (WHERE cr.lifecycle_status IN ('ACCEPTED', 'ACCEPTED_WITH_OBSERVATION'))::int AS "acceptedCnt",
+              COUNT(cr.id) FILTER (WHERE cr.lifecycle_status = 'RETURNED_TO_BRANCH')::int AS "returnedCnt",
+              COUNT(cr.id) FILTER (WHERE cr.ro_sla_breached = true)::int AS "slaBreachedCnt"
+       FROM regions r
+       JOIN branches b ON b.region_id = r.id
+       LEFT JOIN compliance_records cr ON cr.branch_id = b.id
+       LEFT JOIN parameters p ON p.id = cr.parameter_id
+       WHERE ${conds.join(' AND ')}
+       GROUP BY r.id, r.code, r.name, r.name_hi
+       ORDER BY r.code ASC`,
+      filterParams
+    );
+
+    const totalBranchesInScope = regionsRes.rows.reduce((s, r) => s + r.branchCount, 0);
+    const requestedRegionId = req.query.regionId ? String(req.query.regionId) : null;
+    const includeBranches = Boolean(requestedRegionId) || totalBranchesInScope <= 120;
+
+    let branches = [];
+    if (includeBranches) {
+      const brParams = [];
+      const brScope = buildBranchScopeClause(req.auth, 'b', brParams);
+      const brConds = [brScope.clause, 'b.is_active = true'];
+      if (requestedRegionId) {
+        brParams.push(requestedRegionId);
+        brConds.push(`b.region_id = $${brParams.length}::uuid`);
+      }
+      if (req.query.status) {
+        brParams.push(req.query.status);
+        brConds.push(`cr.lifecycle_status = $${brParams.length}`);
+      }
+      if (req.query.category) {
+        brParams.push(req.query.category);
+        brConds.push(`p.category = $${brParams.length}`);
+      }
+      if (req.query.actor) {
+        if (req.query.actor === 'BRANCH') {
+          brConds.push("(cr.lifecycle_status IN ('NOT_CAPTURED', 'RETURNED_TO_BRANCH') OR cr.due_for_refresh = true)");
+        } else if (req.query.actor === 'RO') {
+          brConds.push("cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO')");
+        } else if (req.query.actor === 'HO') {
+          brConds.push('(cr.return_count_90d >= 3 OR cr.ro_sla_breached = true)');
+        }
+      }
+      if (req.query.search) {
+        brParams.push(`%${String(req.query.search).trim()}%`);
+        brConds.push(
+          `(b.code ILIKE $${brParams.length} OR b.name ILIKE $${brParams.length} OR COALESCE(b.city, '') ILIKE $${brParams.length} OR COALESCE(b.attributes->>'ifsc', '') ILIKE $${brParams.length})`
+        );
+      }
+
+      const brRes = await query(
+        `SELECT b.id, b.code, b.name, b.name_hi, b.region_id, r.code AS region_code, r.name AS region_name,
+                b.city, b.attributes->>'ifsc' AS ifsc,
+                COUNT(cr.id)::int AS total,
+                COUNT(cr.id) FILTER (WHERE cr.lifecycle_status = 'NOT_CAPTURED')::int AS "notCapCnt",
+                COUNT(cr.id) FILTER (WHERE cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO'))::int AS "pendingRoCnt",
+                COUNT(cr.id) FILTER (WHERE cr.lifecycle_status IN ('ACCEPTED', 'ACCEPTED_WITH_OBSERVATION'))::int AS "acceptedCnt",
+                COUNT(cr.id) FILTER (WHERE cr.lifecycle_status = 'RETURNED_TO_BRANCH')::int AS "returnedCnt",
+                COUNT(cr.id) FILTER (WHERE cr.ro_sla_breached = true)::int AS "slaBreachedCnt"
+         FROM branches b
+         JOIN regions r ON r.id = b.region_id
+         LEFT JOIN compliance_records cr ON cr.branch_id = b.id
+         LEFT JOIN parameters p ON p.id = cr.parameter_id
+         WHERE ${brConds.join(' AND ')}
+         GROUP BY b.id, b.code, b.name, b.name_hi, b.region_id, r.code, r.name, b.city, b.attributes
+         ORDER BY b.code ASC`,
+        brParams
+      );
+      branches = brRes.rows;
+    }
+
+    const summaryRes = await query(
+      `SELECT
+         COUNT(*)::int AS total,
+         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'NOT_CAPTURED')::int AS not_captured,
+         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'PENDING_RO_CHECK')::int AS pending_ro_check,
+         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED')::int AS accepted,
+         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED_WITH_OBSERVATION')::int AS accepted_with_observation,
+         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'RETURNED_TO_BRANCH')::int AS returned_to_branch,
+         COUNT(*) FILTER (WHERE cr.lifecycle_status = 'REFERRED_TO_RO')::int AS referred_to_ro,
+         COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('NOT_CAPTURED', 'RETURNED_TO_BRANCH') OR cr.due_for_refresh = true)::int AS action_branch,
+         COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('PENDING_RO_CHECK', 'REFERRED_TO_RO'))::int AS action_ro,
+         COUNT(*) FILTER (WHERE cr.return_count_90d >= 3 OR cr.ro_sla_breached = true)::int AS action_ho
+       FROM compliance_records cr
+       JOIN branches b ON b.id = cr.branch_id
+       WHERE ${summaryConds.join(' AND ')}`,
+      summaryFilterParams
+    );
+
+    const catRes = await query(
+      `SELECT DISTINCT p.category FROM parameters p WHERE p.tenant_id = $1::uuid ORDER BY p.category ASC`,
+      [req.auth.tenantId]
+    );
+
+    res.json({
+      serverTime: new Date().toISOString(),
+      regions: regionsRes.rows,
+      branches,
+      summary: summaryRes.rows[0],
+      categories: catRes.rows.map((r) => r.category),
+      totalBranchesInScope,
+    });
+  })
+);
+
 router.get('/', requireAuth, asyncHandler(listRegistersHandler));
 
 router.get(

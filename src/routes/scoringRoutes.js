@@ -37,6 +37,7 @@ router.get(
       branchIds: scopedBranchIds,
       regionId,
       asOf,
+      includeBranchCategories: false,
     });
     const trends = await computeScoreTrends({
       tenantId: req.auth.tenantId,
