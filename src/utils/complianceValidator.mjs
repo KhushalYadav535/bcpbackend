@@ -10,9 +10,20 @@ export const SUPPORTED_FIELD_TYPES = [
   'YES_NO',
   'NUMBER',
   'TEXT',
+  'TEXTAREA',
   'DATE',
+  'TIME',
+  'DATETIME',
+  'DROPDOWN',
+  'RADIO',
   'MULTISELECT',
   'CHECKLIST',
+  'EMAIL',
+  'PHONE',
+  'URL',
+  'CURRENCY',
+  'PERCENTAGE',
+  'RATING',
 ];
 
 export function validateComplianceDraft({
@@ -106,12 +117,124 @@ export function validateComplianceDraft({
         break;
       }
       case 'TEXT':
-      case 'DATE': {
+      case 'TEXTAREA':
+      case 'DATE':
+      case 'TIME':
+      case 'DATETIME': {
         if (!val || String(val).trim() === '') {
           errors.push({
             field: field.key,
             label: field.label,
             message: `${field.label} is required`,
+          });
+        }
+        break;
+      }
+      case 'DROPDOWN':
+      case 'RADIO': {
+        const strVal = val === undefined || val === null ? '' : String(val).trim();
+        const opts = Array.isArray(field.options) ? field.options : [];
+        if (!strVal) {
+          errors.push({
+            field: field.key,
+            label: field.label,
+            message: `${field.label} requires a selection`,
+          });
+        } else if (opts.length > 0 && !opts.includes(strVal)) {
+          errors.push({
+            field: field.key,
+            label: field.label,
+            message: `${field.label} must match one of the allowed options`,
+          });
+        }
+        break;
+      }
+      case 'EMAIL': {
+        const strVal = val === undefined || val === null ? '' : String(val).trim();
+        if (!strVal || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(strVal)) {
+          errors.push({
+            field: field.key,
+            label: field.label,
+            message: `${field.label} requires a valid email address`,
+          });
+        }
+        break;
+      }
+      case 'PHONE': {
+        const strVal = val === undefined || val === null ? '' : String(val).trim();
+        const digits = strVal.replace(/[\s\-()+]/g, '');
+        if (!digits || !/^\d{7,15}$/.test(digits)) {
+          errors.push({
+            field: field.key,
+            label: field.label,
+            message: `${field.label} requires a valid phone number (7–15 digits)`,
+          });
+        }
+        break;
+      }
+      case 'URL': {
+        const strVal = val === undefined || val === null ? '' : String(val).trim();
+        let ok = false;
+        if (strVal) {
+          try {
+            const parsed = new URL(strVal);
+            ok = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+          } catch {
+            ok = false;
+          }
+        }
+        if (!ok) {
+          errors.push({
+            field: field.key,
+            label: field.label,
+            message: `${field.label} requires a valid http(s) URL`,
+          });
+        }
+        break;
+      }
+      case 'CURRENCY': {
+        const num = Number(val);
+        if (val === undefined || val === null || val === '' || !Number.isFinite(num) || num < 0) {
+          errors.push({
+            field: field.key,
+            label: field.label,
+            message: `${field.label} requires a valid non-negative amount`,
+          });
+        }
+        break;
+      }
+      case 'PERCENTAGE': {
+        const num = Number(val);
+        if (
+          val === undefined ||
+          val === null ||
+          val === '' ||
+          !Number.isFinite(num) ||
+          num < 0 ||
+          num > 100
+        ) {
+          errors.push({
+            field: field.key,
+            label: field.label,
+            message: `${field.label} requires a percentage between 0 and 100`,
+          });
+        }
+        break;
+      }
+      case 'RATING': {
+        const num = Number(val);
+        if (
+          val === undefined ||
+          val === null ||
+          val === '' ||
+          !Number.isFinite(num) ||
+          num < 1 ||
+          num > 5
+        ) {
+          errors.push({
+            field: field.key,
+            label: field.label,
+            message: `${field.label} requires a rating between 1 and 5`,
           });
         }
         break;
