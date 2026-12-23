@@ -174,8 +174,8 @@ test('Super Admin lifecycle: newly created tenant has ZERO data + strict cross-t
   const crossBranchScore = await request(app)
     .get(`/api/scoring/branches/${newBrRes.body.branch.id}`)
     .set('Authorization', `Bearer ${demoAdmin.token}`);
-  assert.equal(crossBranchScore.status, 403);
-  assert.equal(crossBranchScore.body.code, 'CROSS_TENANT_FORBIDDEN');
+  assert.equal(crossBranchScore.status, 404);
+  assert.equal(crossBranchScore.body.code, 'NOT_FOUND');
 
   // 6. Provision a SYSTEM_ADMIN user inside Tenant B, verify login & suspend-revokes-sessions
   const provEmail = `sysadmin.${suffix}@emptyb.in`;

@@ -19,6 +19,10 @@ export const env = {
   jwtSecret: process.env.JWT_SECRET || 'bcp-dev-jwt-secret',
   reportSigningSecret:
     process.env.REPORT_SIGNING_SECRET || 'bcp-dev-report-secret',
+  evidenceSigningSecret:
+    process.env.EVIDENCE_SIGNING_SECRET ||
+    process.env.REPORT_SIGNING_SECRET ||
+    'bcp-dev-evidence-secret',
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:3000',
   corsAllowVercelPreviews:
     process.env.CORS_ALLOW_VERCEL_PREVIEWS === 'true' ||
@@ -28,6 +32,7 @@ export const env = {
     (process.env.NODE_ENV || 'development') !== 'production',
   showDevOtpHint:
     process.env.ENABLE_DEV_OTP_HINT === 'true' ||
+    process.env.ALLOW_DEMO_AUTH === 'true' ||
     (process.env.NODE_ENV || 'development') !== 'production',
   uploadDir: path.resolve(rootDir, process.env.UPLOAD_DIR || './storage/evidence'),
   quarantineDir: path.resolve(rootDir, process.env.QUARANTINE_DIR || './storage/quarantine'),

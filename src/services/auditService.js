@@ -36,6 +36,7 @@ export async function writeAuditLog(
   {
     tenantId = undefined,
     actorUserId = null,
+    actorSeatId = null,
     actorRole = null,
     action,
     entityType,
@@ -93,14 +94,15 @@ export async function writeAuditLog(
 
   const insertRes = await client.query(
     `INSERT INTO audit_logs (
-      tenant_id, event_uuid, actor_user_id, actor_role, action, entity_type, entity_id,
+      tenant_id, event_uuid, actor_user_id, actor_seat_id, actor_role, action, entity_type, entity_id,
       branch_id, region_id, ip_address, user_agent, payload, prev_hash, entry_hash, created_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
     RETURNING *`,
     [
       resolvedTenantId,
       eventUuid,
       actorUserId,
+      actorSeatId || null,
       actorRole,
       action,
       entityType,

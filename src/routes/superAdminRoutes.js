@@ -21,11 +21,12 @@ router.get(
               (SELECT COUNT(*)::int FROM branches b WHERE b.tenant_id = t.id) AS branches_count,
               (SELECT COUNT(*)::int FROM users u WHERE u.tenant_id = t.id) AS users_count,
               (SELECT COUNT(*)::int FROM parameters p WHERE p.tenant_id = t.id) AS parameters_count,
-              (SELECT COUNT(*)::int FROM compliance_records cr WHERE cr.tenant_id = t.id) AS records_count,
-              (SELECT COUNT(*)::int FROM evidence_files ef WHERE ef.tenant_id = t.id) AS evidence_count,
+              uc.records_count,
+              uc.evidence_count,
               (SELECT COUNT(*)::int FROM system_settings_versions ssv WHERE ssv.tenant_id = t.id) AS settings_count,
               (SELECT COUNT(*)::int FROM audit_logs al WHERE al.tenant_id = t.id) AS audit_logs_count
        FROM tenants t
+       CROSS JOIN LATERAL bcp.get_tenant_usage_counts(t.id) uc
        ORDER BY t.created_at ASC`
     );
     res.json({ tenants: rows });
@@ -224,12 +225,14 @@ router.delete(
            (SELECT COUNT(*) FROM branches WHERE tenant_id = $1) +
            (SELECT COUNT(*) FROM users WHERE tenant_id = $1) +
            (SELECT COUNT(*) FROM parameters WHERE tenant_id = $1) +
-           (SELECT COUNT(*) FROM compliance_records WHERE tenant_id = $1) +
+           uc.records_count +
+           uc.evidence_count +
+           uc.report_jobs_count +
            (SELECT COUNT(*) FROM system_settings_versions WHERE tenant_id = $1) +
            (SELECT COUNT(*) FROM audit_logs WHERE tenant_id = $1) +
-           (SELECT COUNT(*) FROM report_jobs WHERE tenant_id = $1) +
            (SELECT COUNT(*) FROM exit_exports WHERE tenant_id = $1)
-         )::int AS total_rows`,
+         )::int AS total_rows
+         FROM bcp.get_tenant_usage_counts($1) uc`,
         [tenant.id]
       );
       if (cntRes.rows[0].total_rows > 0) {
@@ -283,10 +286,10 @@ router.post(
       if (!tenant) throw new AppError(404, 'Tenant not found', 'TENANT_NOT_FOUND');
 
       const passHash = body.password ? await bcrypt.hash(body.password, 10) : null;
-      const uIns = await client.query(
+      await client.query(
         `INSERT INTO users (
           tenant_id, is_super_admin, employee_code, full_name, full_name_hi, email, phone, password_hash, sso_subject
-        ) VALUES ($1, false, $2, $3, $4, $5, $6, $7, $5)
+        ) VALUES ($1, false, $2, $3, $4, $5, NULLIF($6, ''), $7, $5)
         RETURNING id, tenant_id, employee_code, full_name, full_name_hi, email, phone, is_active, created_at`,
         [
           tenant.id,
@@ -297,14 +300,37 @@ router.post(
           body.phone.trim(),
           passHash,
         ]
+      ).then(async (uIns) => {
+        const user = uIns.rows[0];
+        await client.query(
+          `INSERT INTO user_roles (user_id, role, scope_type, valid_from, assigned_by)
+           VALUES ($1, $2, 'BANK', CURRENT_DATE, $3)`,
+          [user.id, body.role, req.auth.user.id]
+        );
+        await client.query('SELECT bcp.provision_seats_for_tenant($1, $2)', [tenant.id, req.auth.user.id]);
+        const sRes = await client.query(
+          `SELECT id FROM seats WHERE tenant_id = $1 AND role = $2 AND scope_type = 'BANK' AND is_active = true LIMIT 1`,
+          [tenant.id, body.role]
+        );
+        if (sRes.rows[0]) {
+          await client.query(
+            `UPDATE seat_holdings SET is_active = false, valid_to = NOW(), closed_by = $2, closed_at = NOW()
+             WHERE seat_id = $1 AND is_active = true`,
+            [sRes.rows[0].id, req.auth.user.id]
+          );
+          await client.query(
+            `INSERT INTO seat_holdings (tenant_id, seat_id, person_id, is_active, reason, assigned_by)
+             VALUES ($1,$2,$3,true,'Initial tenant admin seat assignment',$4)`,
+            [tenant.id, sRes.rows[0].id, user.id, req.auth.user.id]
+          );
+        }
+        return user;
+      });
+      const uRes = await client.query(
+        'SELECT id, tenant_id, employee_code, full_name, full_name_hi, email, phone, is_active, created_at FROM users WHERE tenant_id = $1 AND LOWER(email) = LOWER($2) LIMIT 1',
+        [tenant.id, body.email.trim()]
       );
-      const user = uIns.rows[0];
-
-      await client.query(
-        `INSERT INTO user_roles (user_id, role, scope_type, valid_from, assigned_by)
-         VALUES ($1, $2, 'BANK', CURRENT_DATE, $3)`,
-        [user.id, body.role, req.auth.user.id]
-      );
+      const user = uRes.rows[0];
 
       await writeAuditLog(client, {
         tenantId: tenant.id,

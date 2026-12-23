@@ -16,6 +16,7 @@ import {
   requireRoles,
   requireTenantContext,
 } from '../middleware/auth.js';
+import { buildSignedEvidenceUrl } from '../utils/evidenceSigning.js';
 
 const router = express.Router();
 router.use(requireAuth, requireTenantContext);
@@ -293,15 +294,16 @@ router.post(
 
       const visitIns = await client.query(
         `INSERT INTO auditor_visits (
-          tenant_id, branch_id, auditor_user_id, assignment_id, status, start_latitude, start_longitude, start_distance_m
-        ) VALUES ($1,$2,$3,$4,'IN_PROGRESS',$5,$6,$7)
+          tenant_id, branch_id, auditor_user_id, auditor_seat_id, assignment_id, status, start_latitude, start_longitude, start_distance_m
+        ) VALUES ($1,$2,$3,$4,$5,'IN_PROGRESS',$6,$7,$8)
         RETURNING *`,
-        [branch.tenant_id, branchId, req.auth.user.id, assignment?.id || null, latitude, longitude, distanceM]
+        [branch.tenant_id, branchId, req.auth.user.id, req.auth.activeSeatId || null, assignment?.id || null, latitude, longitude, distanceM]
       );
 
       await writeAuditLog(client, {
         tenantId: branch.tenant_id,
         actorUserId: req.auth.user.id,
+        actorSeatId: req.auth.activeSeatId,
         actorRole: req.auth.activeRole,
         action: 'AUDITOR_VISIT_STARTED',
         entityType: 'auditor_visits',
@@ -333,6 +335,7 @@ router.post(
     if (!visit || visit.status !== 'IN_PROGRESS') {
       throw new AppError(404, 'Open audit visit not found', 'NOT_FOUND');
     }
+    await assertBranchInScope(req.auth, visit.branch_id);
 
     const out = await withTransaction(async (client) => {
       const { settings } = await getActiveSettings(client, visit.tenant_id);
@@ -395,6 +398,7 @@ router.post(
       if (!visit || visit.status !== 'IN_PROGRESS') {
         throw new AppError(404, 'Open audit visit not found', 'NOT_FOUND');
       }
+      await assertBranchInScope(req.auth, visit.branch_id, client);
 
       const chRes = await client.query(
         `SELECT * FROM otp_challenges
@@ -517,7 +521,23 @@ router.get(
       params.slice(0, scope.params.length)
     );
 
-    res.json({ observations: obsRes.rows, visits: visitsRes.rows });
+    const observations = obsRes.rows.map((row) => {
+      const evIds = Array.isArray(row.evidence_ids) ? row.evidence_ids : [];
+      return {
+        ...row,
+        evidenceSignedUrls: evIds.map((eid) => ({
+          id: eid,
+          signedUrl: buildSignedEvidenceUrl({
+            evidenceId: eid,
+            tenantId: req.auth.tenantId,
+            userId: req.auth.user.id,
+            seatId: req.auth.activeSeatId,
+          }),
+        })),
+      };
+    });
+
+    res.json({ observations, visits: visitsRes.rows });
   })
 );
 
@@ -548,14 +568,15 @@ router.post(
       );
       const visit = visitRes.rows[0];
       if (!visit) throw new AppError(404, 'Audit visit not found', 'NOT_FOUND');
+      await assertBranchInScope(req.auth, visit.branch_id, client);
       if (visit.status !== 'IN_PROGRESS') {
         throw new AppError(400, 'Visit is closed; observations are frozen', 'VISIT_CLOSED');
       }
 
       const ins = await client.query(
         `INSERT INTO auditor_observations (
-          tenant_id, visit_id, branch_id, record_id, auditor_user_id, severity, title, description, evidence_ids
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+          tenant_id, visit_id, branch_id, record_id, auditor_user_id, auditor_seat_id, severity, title, description, evidence_ids
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
         RETURNING *`,
         [
           visit.tenant_id,
@@ -563,6 +584,7 @@ router.post(
           visit.branch_id,
           body.recordId || null,
           req.auth.user.id,
+          req.auth.activeSeatId || null,
           body.severity,
           body.title,
           body.description,
@@ -684,17 +706,17 @@ router.post(
 
       const upd = await client.query(
         `UPDATE auditor_observations
-         SET ho_decision = $2, ho_decided_by = $3, ho_decision_comment = $4, ho_decided_at = NOW()
+         SET ho_decision = $2, ho_decided_by = $3, ho_decided_by_seat_id = $4, ho_decision_comment = $5, ho_decided_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [obs.id, decision, req.auth.user.id, comment]
+        [obs.id, decision, req.auth.user.id, req.auth.activeSeatId || null, comment]
       );
 
       let recordUpdated = false;
       if (obs.record_id && (decision === 'FORWARDED_TO_BRANCH' || decision === 'REFERRED_TO_RO')) {
         const actRes = await client.query(
-          `SELECT bcp.auditor_act_on_record($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::text) AS updated`,
-          [obs.record_id, req.auth.user.id, req.auth.activeRole, decision, comment]
+          `SELECT bcp.auditor_act_on_record($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::text, $6::uuid) AS updated`,
+          [obs.record_id, req.auth.user.id, req.auth.activeRole, decision, comment, req.auth.activeSeatId || null]
         );
         recordUpdated = Boolean(actRes.rows[0]?.updated);
       }
@@ -722,6 +744,7 @@ router.post(
       await writeAuditLog(client, {
         tenantId: obs.tenant_id,
         actorUserId: req.auth.user.id,
+        actorSeatId: req.auth.activeSeatId,
         actorRole: req.auth.activeRole,
         action: `HO_OBSERVATION_${decision}`,
         entityType: 'auditor_observations',

@@ -15,6 +15,9 @@ import auditorRoutes from './routes/auditorRoutes.js';
 import scoringRoutes from './routes/scoringRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
 import superAdminRoutes from './routes/superAdminRoutes.js';
+import seatRoutes from './routes/seatRoutes.js';
+import reportPositionRoutes from './routes/reportPositionRoutes.js';
+import fieldChangeRequestRoutes from './routes/fieldChangeRequestRoutes.js';
 import { requireAuth, requireTenantContext, assertBranchInScope } from './middleware/auth.js';
 import { asyncHandler } from './utils/errors.js';
 
@@ -83,6 +86,9 @@ export function createApp() {
   app.use('/api/auditor', generalLimiter, auditorRoutes);
   app.use('/api/scoring', generalLimiter, scoringRoutes);
   app.use('/api/admin', generalLimiter, adminRoutes);
+  app.use('/api/reports', generalLimiter, reportPositionRoutes);
+  app.use('/api/field-change-requests', generalLimiter, fieldChangeRequestRoutes);
+  app.use('/api/seats', generalLimiter, seatRoutes);
   app.use('/api/super-admin', generalLimiter, superAdminRoutes);
 
   app.use(errorHandler);

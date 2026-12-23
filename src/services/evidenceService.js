@@ -138,6 +138,7 @@ export async function analyzeAndStoreEvidence(
     recordVersionId = null,
     auditorObservationId = null,
     uploadedBy,
+    uploadedBySeatId = null,
     actorRole,
     latitude = null,
     longitude = null,
@@ -165,10 +166,10 @@ export async function analyzeAndStoreEvidence(
   if (!scan.clean) {
     const rejRes = await client.query(
       `INSERT INTO evidence_files (
-        tenant_id, branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
+        tenant_id, branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by, uploaded_by_seat_id,
         file_name, mime_type, file_size, storage_path, quarantine_path, sha256_hash,
         evidence_status, scan_status, storage_tier, flags, has_flags, year
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'REJECTED',$13,'HOT',$14,true,$15)
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'REJECTED',$14,'HOT',$15,true,$16)
       RETURNING *`,
       [
         branch.tenant_id,
@@ -177,6 +178,7 @@ export async function analyzeAndStoreEvidence(
         recordVersionId,
         auditorObservationId,
         uploadedBy,
+        uploadedBySeatId,
         fileName,
         mimeType,
         buffer.length,
@@ -198,6 +200,7 @@ export async function analyzeAndStoreEvidence(
     await writeAuditLog(client, {
       tenantId: branch.tenant_id,
       actorUserId: uploadedBy,
+      actorSeatId: uploadedBySeatId,
       actorRole,
       action: 'EVIDENCE_QUARANTINE_REJECTED',
       entityType: 'evidence_files',
@@ -360,10 +363,10 @@ export async function analyzeAndStoreEvidence(
     if (settings.integrityBlocksCapture === true) {
       const rejIntRes = await client.query(
         `INSERT INTO evidence_files (
-          tenant_id, branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
+          tenant_id, branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by, uploaded_by_seat_id,
           file_name, mime_type, file_size, storage_path, quarantine_path, sha256_hash,
           evidence_status, scan_status, storage_tier, flags, has_flags, year
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'REJECTED','CLEAN','HOT',$13,true,$14)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'REJECTED','CLEAN','HOT',$14,true,$15)
         RETURNING *`,
         [
           branch.tenant_id,
@@ -372,6 +375,7 @@ export async function analyzeAndStoreEvidence(
           recordVersionId,
           auditorObservationId,
           uploadedBy,
+          uploadedBySeatId,
           fileName,
           mimeType,
           buffer.length,
@@ -386,6 +390,7 @@ export async function analyzeAndStoreEvidence(
       await writeAuditLog(client, {
         tenantId: branch.tenant_id,
         actorUserId: uploadedBy,
+        actorSeatId: uploadedBySeatId,
         actorRole,
         action: 'EVIDENCE_INTEGRITY_BLOCKED',
         entityType: 'evidence_files',
@@ -429,14 +434,14 @@ export async function analyzeAndStoreEvidence(
 
   const insertRes = await client.query(
     `INSERT INTO evidence_files (
-      tenant_id, branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by,
+      tenant_id, branch_id, record_id, record_version_id, auditor_observation_id, uploaded_by, uploaded_by_seat_id,
       file_name, mime_type, file_size, storage_path, quarantine_path, sha256_hash, perceptual_hash,
       width, height, latitude, longitude, gps_accuracy_m, distance_from_branch_m,
       captured_at, device_info, stamp_data, flags, has_flags, year,
       evidence_status, scan_status, storage_tier, object_lock_until
     ) VALUES (
-      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,
-      'VERIFIED','CLEAN','HOT',$26
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,
+      'VERIFIED','CLEAN','HOT',$27
     ) RETURNING *`,
     [
       branch.tenant_id,
@@ -445,6 +450,7 @@ export async function analyzeAndStoreEvidence(
       recordVersionId,
       auditorObservationId,
       uploadedBy,
+      uploadedBySeatId,
       fileName,
       mimeType,
       buffer.length,
@@ -507,6 +513,7 @@ export async function analyzeAndStoreEvidence(
   await writeAuditLog(client, {
     tenantId: branch.tenant_id,
     actorUserId: uploadedBy,
+    actorSeatId: uploadedBySeatId,
     actorRole,
     action: 'EVIDENCE_VERIFIED_PROMOTED',
     entityType: 'evidence_files',

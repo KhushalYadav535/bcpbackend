@@ -23,6 +23,7 @@ import { notifyRoleUsers } from '../services/notificationService.js';
 import { enforceIdempotency } from '../middleware/idempotency.js';
 import {
   assertBranchInScope,
+  assertRegionInScope,
   buildBranchScopeClause,
   requireAuth,
   requireRoles,
@@ -41,10 +42,20 @@ router.get(
   requireAuth,
   requireTenantContext,
   asyncHandler(async (req, res) => {
-    const { rows } = await query(
-      'SELECT * FROM regions WHERE tenant_id = $1::uuid ORDER BY code',
-      [req.auth.tenantId]
-    );
+    const params = [req.auth.tenantId];
+    let cond = 'tenant_id = $1::uuid';
+    if (req.auth.activeRole === 'RO_CHECKER' || req.auth.activeRole === 'AUDITOR') {
+      if (req.auth.regionId) {
+        params.push(req.auth.regionId);
+        cond += ` AND id = $${params.length}::uuid`;
+      } else {
+        cond += ' AND 1=0';
+      }
+    } else if (req.auth.activeRole === 'BRANCH_USER' && req.auth.regionId) {
+      params.push(req.auth.regionId);
+      cond += ` AND id = $${params.length}::uuid`;
+    }
+    const { rows } = await query(`SELECT * FROM regions WHERE ${cond} ORDER BY code`, params);
     res.json({ regions: rows });
   })
 );
@@ -72,9 +83,14 @@ router.post(
         [req.auth.tenantId, body.code.toUpperCase().trim(), body.name.trim(), body.nameHi.trim(), body.state.trim()]
       );
       const region = ins.rows[0];
+      await client.query('SELECT bcp.provision_seats_for_tenant($1, $2)', [
+        req.auth.tenantId,
+        req.auth.user.id,
+      ]);
       await writeAuditLog(client, {
         tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
+        actorSeatId: req.auth.activeSeatId,
         actorRole: req.auth.activeRole,
         action: 'REGION_CREATED',
         entityType: 'regions',
@@ -216,6 +232,10 @@ router.post(
         ]
       );
       const branch = ins.rows[0];
+      await client.query('SELECT bcp.provision_seats_for_tenant($1, $2)', [
+        req.auth.tenantId,
+        req.auth.user.id,
+      ]);
       const sync = await syncRegisterForBranch(client, {
         branch: { ...branch, region_code: regCheck.rows[0].code },
         actorUserId: req.auth.user.id,
@@ -225,6 +245,7 @@ router.post(
       await writeAuditLog(client, {
         tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
+        actorSeatId: req.auth.activeSeatId,
         actorRole: req.auth.activeRole,
         action: 'BRANCH_CREATED',
         entityType: 'branches',
@@ -439,9 +460,15 @@ router.post(
         }
       }
 
+      await client.query('SELECT bcp.provision_seats_for_tenant($1, $2)', [
+        req.auth.tenantId,
+        req.auth.user.id,
+      ]);
+
       await writeAuditLog(client, {
         tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
+        actorSeatId: req.auth.activeSeatId,
         actorRole: req.auth.activeRole,
         action: 'BRANCHES_CSV_IMPORTED',
         entityType: 'branches',
@@ -1177,16 +1204,41 @@ router.post(
     if (body.params?.branchId) {
       await assertBranchInScope(req.auth, String(body.params.branchId));
     }
+    if (body.params?.regionId) {
+      await assertRegionInScope(req.auth, String(body.params.regionId));
+    }
+
+    const effectiveScopeRegionId =
+      req.auth.activeRole === 'RO_CHECKER'
+        ? req.auth.regionId
+        : body.params?.regionId || null;
+    const effectiveScopeBranchIds =
+      req.auth.activeRole === 'BRANCH_USER' || req.auth.activeRole === 'AUDITOR'
+        ? req.auth.allowedBranchIds || []
+        : body.params?.branchId
+          ? [String(body.params.branchId)]
+          : null;
 
     const ins = await withTransaction(async (client) => {
       const r = await client.query(
-        `INSERT INTO report_jobs (tenant_id, report_type, format, params, requested_by, status)
-         VALUES ($1,$2,$3,$4,$5,'QUEUED') RETURNING *`,
-        [req.auth.tenantId, body.reportType, body.format, JSON.stringify(body.params), req.auth.user.id]
+        `INSERT INTO report_jobs (
+          tenant_id, report_type, format, params, requested_by, scope_role, scope_region_id, scope_branch_ids, status
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'QUEUED') RETURNING *`,
+        [
+          req.auth.tenantId,
+          body.reportType,
+          body.format,
+          JSON.stringify(body.params),
+          req.auth.user.id,
+          req.auth.activeRole,
+          effectiveScopeRegionId,
+          effectiveScopeBranchIds,
+        ]
       );
       await writeAuditLog(client, {
         tenantId: req.auth.tenantId,
         actorUserId: req.auth.user.id,
+        actorSeatId: req.auth.activeSeatId,
         actorRole: req.auth.activeRole,
         action: 'REPORT_QUEUED',
         entityType: 'report_jobs',
@@ -1213,9 +1265,11 @@ router.get(
       throw new AppError(410, 'Report download link expired or invalid (24-hour validity)', 'LINK_EXPIRED');
     }
 
-    const jobRes = await query('SELECT * FROM report_jobs WHERE id = $1', [payload.jobId]);
+    const jobRes = await query('SELECT * FROM bcp.get_report_job_by_token($1)', [req.params.token]);
     const job = jobRes.rows[0];
-    if (!job || !job.file_path) throw new AppError(404, 'Report file not found', 'NOT_FOUND');
+    if (!job || !job.file_path || job.id !== payload.jobId) {
+      throw new AppError(404, 'Report file not found', 'NOT_FOUND');
+    }
 
     const absPath = path.join(env.reportDir, job.file_path);
     const buf = await fs.readFile(absPath);
@@ -1486,9 +1540,11 @@ router.get(
     if (!payload || !payload.exitExportId || payload.exp < Date.now()) {
       throw new AppError(410, 'Exit export link expired or invalid', 'LINK_EXPIRED');
     }
-    const eeRes = await query('SELECT * FROM exit_exports WHERE id = $1', [payload.exitExportId]);
+    const eeRes = await query('SELECT * FROM bcp.get_exit_export_by_token($1)', [req.params.token]);
     const ee = eeRes.rows[0];
-    if (!ee || !ee.file_path) throw new AppError(404, 'Exit export package not found', 'NOT_FOUND');
+    if (!ee || !ee.file_path || ee.id !== payload.exitExportId) {
+      throw new AppError(404, 'Exit export package not found', 'NOT_FOUND');
+    }
 
     const buf = await fs.readFile(path.join(env.exportDir, ee.file_path));
     res.setHeader('Content-Type', 'application/json');

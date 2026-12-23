@@ -7,6 +7,56 @@ import { writeAuditLog } from '../services/auditService.js';
 import { notifyRoleUsers } from '../services/notificationService.js';
 import { getActiveSettings } from '../services/settingsService.js';
 import { enforceIdempotency } from '../middleware/idempotency.js';
+import { buildSignedEvidenceUrl } from '../utils/evidenceSigning.js';
+import { createFieldChangeRequestHandler } from './fieldChangeRequestRoutes.js';
+
+function computeBranchPrefillValues(record) {
+  const fieldsSchema = Array.isArray(record?.fields_schema) ? record.fields_schema : [];
+  const prefill = {};
+  for (const f of fieldsSchema) {
+    if (!f?.prefillSource) continue;
+    const src = String(f.prefillSource);
+    if (src === 'region.name' && record.region_name) prefill[f.key] = record.region_name;
+    else if (src === 'region.code' && record.region_code) prefill[f.key] = record.region_code;
+    else if (src === 'branch.name' && record.branch_name) prefill[f.key] = record.branch_name;
+    else if (src === 'branch.code' && record.branch_code) prefill[f.key] = record.branch_code;
+    else if (src === 'branch.address' && record.branch_address) prefill[f.key] = record.branch_address;
+    else if (src.startsWith('branch.attributes.') && record.branch_attributes) {
+      const attrKey = src.slice('branch.attributes.'.length);
+      if (record.branch_attributes[attrKey] !== undefined && record.branch_attributes[attrKey] !== null) {
+        prefill[f.key] = record.branch_attributes[attrKey];
+      }
+    }
+  }
+  return prefill;
+}
+
+async function assertNoLockedOneTimeMutation(client, rec, fieldResponses = {}) {
+  const locked = rec.locked_one_time_fields || {};
+  const lockedEntries = Object.entries(locked);
+  if (lockedEntries.length === 0) return;
+
+  const unlockedRes = await client.query(
+    `SELECT field_key FROM field_change_requests
+     WHERE record_id = $1 AND status = 'UNLOCKED' AND (unlocked_until IS NULL OR unlocked_until > NOW())`,
+    [rec.id]
+  );
+  const unlockedSet = new Set(unlockedRes.rows.map((r) => r.field_key));
+
+  for (const [key, lockedVal] of lockedEntries) {
+    if (Object.prototype.hasOwnProperty.call(fieldResponses, key)) {
+      const incoming = fieldResponses[key];
+      if (JSON.stringify(incoming) !== JSON.stringify(lockedVal) && !unlockedSet.has(key)) {
+        throw new AppError(
+          403,
+          `Field "${key}" is a locked One-Time field and requires an approved Change Request before editing`,
+          'FIELD_LOCKED',
+          { fieldKey: key }
+        );
+      }
+    }
+  }
+}
 import {
   assertBranchInScope,
   buildBranchScopeClause,
@@ -105,7 +155,7 @@ export async function listRegistersHandler(req, res) {
 
   const whereSql = conds.join(' AND ');
   const schemaCols = includeSchema
-    ? ', pv.guidance_text, pv.guidance_text_hi, pv.sample_photo_url, pv.fields_schema, rv_latest.field_responses AS latest_field_responses'
+    ? ', b.address AS branch_address, b.attributes AS branch_attributes, pv.guidance_text, pv.guidance_text_hi, pv.sample_photo_url, pv.fields_schema, rv_latest.field_responses AS latest_field_responses'
     : '';
 
   const rowsRes = await query(
@@ -356,6 +406,8 @@ router.get(
       `SELECT cr.*,
               b.code AS branch_code, b.name AS branch_name, b.name_hi AS branch_name_hi,
               b.latitude AS branch_latitude, b.longitude AS branch_longitude, b.address AS branch_address,
+              b.city AS branch_city, b.state AS branch_state, b.pincode AS branch_pincode,
+              b.attributes AS branch_attributes,
               b.region_id, r.code AS region_code, r.name AS region_name,
               p.code AS parameter_code, p.category, p.category_hi,
               pv.version_number AS parameter_version_number, pv.title, pv.title_hi,
@@ -416,19 +468,58 @@ router.get(
       [record.id]
     );
 
+    const fcrRes = await query(
+      `SELECT fcr.*, ur.full_name AS requested_by_name, uro.full_name AS ro_recommended_by_name, uho.full_name AS ho_decided_by_name
+       FROM field_change_requests fcr
+       JOIN users ur ON ur.id = fcr.requested_by
+       LEFT JOIN users uro ON uro.id = fcr.ro_recommended_by
+       LEFT JOIN users uho ON uho.id = fcr.ho_decided_by
+       WHERE fcr.record_id = $1
+       ORDER BY fcr.created_at DESC`,
+      [record.id]
+    );
+    const unlockedFieldKeys = fcrRes.rows
+      .filter((r) => r.status === 'UNLOCKED' && (!r.unlocked_until || new Date(r.unlocked_until) > new Date()))
+      .map((r) => r.field_key);
+    const prefilledValues = computeBranchPrefillValues(record);
+
     const { settings } = await getActiveSettings(null, record.tenant_id);
+
+    const signedEvidence = evidenceRes.rows.map((ev) => ({
+      ...ev,
+      signedUrl:
+        ev.evidence_status === 'VERIFIED'
+          ? buildSignedEvidenceUrl({
+              evidenceId: ev.id,
+              tenantId: req.auth.tenantId,
+              userId: req.auth.user.id,
+              seatId: req.auth.activeSeatId,
+            })
+          : null,
+    }));
 
     res.setHeader('ETag', `"${record.version_lock}"`);
     res.json({
       record,
       versions: versionsRes.rows,
       decisions: decisionsRes.rows,
-      evidence: evidenceRes.rows,
+      evidence: signedEvidence,
       draft: draftRes.rows[0] || null,
       auditorObservations: obsRes.rows,
+      prefilledValues,
+      lockedFields: record.locked_one_time_fields || {},
+      unlockedFieldKeys,
+      changeRequests: fcrRes.rows,
       geofenceRadiusMeters: settings.geofenceRadiusMeters,
     });
   })
+);
+
+router.post(
+  '/:id/field-change-requests',
+  requireAuth,
+  requireRoles('BRANCH_USER', 'SYSTEM_ADMIN'),
+  asyncHandler(createFieldChangeRequestHandler)
 );
 
 function parseExpectedLock(req, bodyExpected) {
@@ -499,6 +590,7 @@ router.put(
       const rec = recRes.rows[0];
       if (!rec) throw new AppError(404, 'Record not found', 'NOT_FOUND');
       await assertBranchInScope(req.auth, rec.branch_id, client);
+      await assertNoLockedOneTimeMutation(client, rec, body.fieldResponses || {});
 
       const validationErrors = body.responseType
         ? validateRecordSubmission({
@@ -565,9 +657,12 @@ router.put(
 
 async function submitRecordVersionCore(client, { req, recordId, body }) {
   const recRes = await client.query(
-    `SELECT cr.*, b.region_id, b.code AS branch_code, pv.fields_schema, pv.title, p.code AS parameter_code
+    `SELECT cr.*, b.region_id, b.code AS branch_code, b.name AS branch_name, b.address AS branch_address,
+            b.attributes AS branch_attributes, r.code AS region_code, r.name AS region_name,
+            pv.fields_schema, pv.title, p.code AS parameter_code
      FROM compliance_records cr
      JOIN branches b ON b.id = cr.branch_id
+     JOIN regions r ON r.id = b.region_id
      JOIN parameters p ON p.id = cr.parameter_id
      JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
      WHERE cr.id = $1 FOR UPDATE`,
@@ -577,12 +672,27 @@ async function submitRecordVersionCore(client, { req, recordId, body }) {
   if (!rec) throw new AppError(404, 'Compliance record not found', 'NOT_FOUND');
   await assertBranchInScope(req.auth, rec.branch_id, client);
 
+  const mergedFieldResponses = { ...(body.fieldResponses || {}) };
+  await assertNoLockedOneTimeMutation(client, rec, mergedFieldResponses);
+
+  // Carry forward locked one-time values & Branch Master prefill values automatically if omitted
+  for (const [k, v] of Object.entries(rec.locked_one_time_fields || {})) {
+    if (mergedFieldResponses[k] === undefined) mergedFieldResponses[k] = v;
+  }
+  const prefilled = computeBranchPrefillValues(rec);
+  for (const [k, v] of Object.entries(prefilled)) {
+    if (mergedFieldResponses[k] === undefined || mergedFieldResponses[k] === '') {
+      mergedFieldResponses[k] = v;
+    }
+  }
+  body.fieldResponses = mergedFieldResponses;
+
   const errors = validateRecordSubmission({
     responseType: body.responseType,
     naReason: body.naReason,
     actionPlan: body.actionPlan,
     targetDate: body.targetDate,
-    fieldResponses: body.fieldResponses || {},
+    fieldResponses: mergedFieldResponses,
     fieldsSchema: rec.fields_schema || [],
   });
   if (errors.length > 0) {
@@ -657,7 +767,7 @@ async function submitRecordVersionCore(client, { req, recordId, body }) {
     `SELECT * FROM bcp.submit_version(
       $1::uuid, $2::varchar, $3::jsonb, $4::text, $5::text, $6::date,
       $7::uuid, $8::varchar, $9::timestamptz, $10::double precision,
-      $11::double precision, $12::double precision, $13::varchar, $14::boolean, $15::uuid[]
+      $11::double precision, $12::double precision, $13::varchar, $14::boolean, $15::uuid[], $16::uuid
     )`,
     [
       rec.id,
@@ -675,6 +785,7 @@ async function submitRecordVersionCore(client, { req, recordId, body }) {
       body.deviceId || req.auth.deviceId || null,
       Boolean(body.forceResolveConflict),
       evidenceArr.length > 0 ? evidenceArr : null,
+      req.auth.activeSeatId || null,
     ]
   );
 
@@ -701,6 +812,7 @@ async function submitRecordVersionCore(client, { req, recordId, body }) {
   await writeAuditLog(client, {
     tenantId: rec.tenant_id,
     actorUserId: req.auth.user.id,
+    actorSeatId: req.auth.activeSeatId,
     actorRole: req.auth.activeRole,
     action: 'RECORD_VERSION_SUBMITTED',
     entityType: 'record_versions',

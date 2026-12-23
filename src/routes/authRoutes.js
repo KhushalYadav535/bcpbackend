@@ -25,7 +25,13 @@ async function findLoginUser(identifier, tenantCode = null) {
     `SELECT u.*, t.code AS tenant_code, t.name AS tenant_name, t.name_hi AS tenant_name_hi, t.status AS tenant_status
      FROM users u
      LEFT JOIN tenants t ON t.id = u.tenant_id
-     WHERE (LOWER(u.email) = LOWER($1) OR LOWER(u.employee_code) = LOWER($1) OR u.phone = $1 OR u.sso_subject = $1)
+     WHERE (
+       LOWER(u.email) = LOWER($1)
+       OR LOWER(u.employee_code) = LOWER($1)
+       OR u.phone = $1
+       OR (u.phone IS NOT NULL AND length(bcp.normalize_phone($1)) >= 7 AND bcp.normalize_phone(u.phone) = bcp.normalize_phone($1))
+       OR u.sso_subject = $1
+     )
        AND u.is_active = true
        AND ($2::text IS NULL OR UPPER(t.code) = $2)
      ORDER BY u.is_super_admin DESC, u.created_at ASC`,
@@ -67,7 +73,7 @@ async function issueSessionAndResponse(
   const userTenantId = user.tenant_id || null;
   const roles = await loadActiveUserRoles(user.id, client);
   if (roles.length === 0) {
-    throw new AppError(403, 'User has no active role within validity dates', 'NO_ACTIVE_ROLE');
+    throw new AppError(401, 'Your seat holding is vacated or expired; login denied', 'SEAT_VACATED');
   }
 
   const needsMfa = roles.some((r) => MFA_REQUIRED_ROLES.has(r.role));
@@ -215,13 +221,14 @@ async function issueSessionAndResponse(
   // Create active session
   const jti = crypto.randomUUID();
   const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000);
+  const defaultSeat = roles[0];
   await client.query(
-    `INSERT INTO user_sessions (user_id, device_id, token_jti, auth_method, mfa_verified, expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
-    [user.id, device.id, jti, authMethod, effectiveMfa, expiresAt]
+    `INSERT INTO user_sessions (user_id, device_id, token_jti, auth_method, mfa_verified, active_seat_id, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [user.id, device.id, jti, authMethod, effectiveMfa, defaultSeat.seat_id, expiresAt]
   );
 
-  await client.query('UPDATE users SET last_login_at = NOW() WHERE id = $1', [user.id]);
+  await client.query('UPDATE users SET last_login_at = NOW(), offline_wipe_after = NULL WHERE id = $1', [user.id]);
 
   const token = jwt.sign(
     {
@@ -236,14 +243,39 @@ async function issueSessionAndResponse(
   await writeAuditLog(client, {
     tenantId: userTenantId,
     actorUserId: user.id,
-    actorRole: roles[0].role,
+    actorSeatId: defaultSeat.seat_id,
+    actorRole: defaultSeat.role,
     action: 'LOGIN_SUCCESS',
     entityType: 'users',
     entityId: user.id,
     ipAddress: req.ip,
     userAgent: req.headers['user-agent'],
-    payload: { authMethod, mfaVerified: effectiveMfa, deviceId: device.id },
+    payload: {
+      authMethod,
+      mfaVerified: effectiveMfa,
+      deviceId: device.id,
+      seatId: defaultSeat.seat_id,
+      seatCode: defaultSeat.seat_code,
+    },
   });
+
+  const activeSeat = {
+    id: defaultSeat.seat_id,
+    seatCode: defaultSeat.seat_code,
+    title: defaultSeat.seat_title,
+    titleHi: defaultSeat.seat_title_hi,
+    role: defaultSeat.role,
+    scopeType: defaultSeat.scope_type,
+    scopeRegionId: defaultSeat.scope_region_id,
+    scopeBranchId: defaultSeat.scope_branch_id,
+    branchCode: defaultSeat.branch_code,
+    branchName: defaultSeat.branch_name,
+    regionCode: defaultSeat.region_code,
+    regionName: defaultSeat.region_name,
+    holdingId: defaultSeat.holding_id,
+    validFrom: defaultSeat.valid_from,
+    validTo: defaultSeat.valid_to,
+  };
 
   return {
     status: 'AUTHENTICATED',
@@ -256,12 +288,17 @@ async function issueSessionAndResponse(
       email: user.email,
       phone: user.phone,
       preferredLanguage: user.preferred_language,
+      allowMultiSeat: Boolean(user.allow_multi_seat),
+      offlineWipeAfter: null,
       tenantId: userTenantId,
       isSuperAdmin: Boolean(user.is_super_admin),
     },
     activeTenant,
     roles,
-    activeRole: roles[0].role,
+    seats: roles,
+    activeSeat,
+    activeSeatId: defaultSeat.seat_id,
+    activeRole: defaultSeat.role,
     deviceId: device.id,
   };
 }
@@ -316,7 +353,9 @@ router.post(
       return {
         challengeId: ch.rows[0].id,
         expiresAt: ch.rows[0].expires_at,
-        maskedDestination: user.email,
+        maskedDestination: user.phone
+          ? `${user.phone.slice(0, 3)}****${user.phone.slice(-3)} / ${user.email}`
+          : user.email,
         devOtpHint: env.showDevOtpHint ? otpCode : undefined,
       };
     });
@@ -468,6 +507,14 @@ router.post(
     });
     const body = schema.parse(req.body);
 
+    if (!env.allowDemoAuth) {
+      throw new AppError(
+        403,
+        'Direct simulated SSO/demo login is disabled in strict production; use verified IdP callback or OTP login',
+        'DEMO_AUTH_DISABLED'
+      );
+    }
+
     const user = await findLoginUser(body.identifier, body.tenantCode);
     if (!user) {
       throw new AppError(401, 'SSO identity not mapped to an active portal user', 'SSO_USER_NOT_FOUND');
@@ -573,8 +620,13 @@ router.get(
       user: { ...req.auth.user, ...(prefRes.rows[0] || {}) },
       activeTenant: req.auth.activeTenant,
       roles: req.auth.roles,
+      seats: req.auth.seats,
+      activeSeat: req.auth.activeSeat,
+      activeSeatId: req.auth.activeSeatId,
       activeRole: req.auth.activeRole,
       auditorBranchIds: req.auth.auditorBranchIds,
+      offlineWipeAfter: req.auth.user.offlineWipeAfter,
+      forceWipeOffline: Boolean(req.auth.user.offlineWipeAfter),
       devices: devicesRes.rows,
       appVersionPolicy: {
         platform: 'android',
@@ -584,6 +636,213 @@ router.get(
         updateRequired,
       },
     });
+  })
+);
+
+// Switch active seat for a multi-seat person & persist on session
+router.post(
+  '/switch-seat',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({ seatId: z.string().uuid() });
+    const { seatId } = schema.parse(req.body);
+    const matched = req.auth.seats.find((s) => s.seat_id === seatId);
+    if (!matched) {
+      throw new AppError(403, 'Target seat is not actively held by your account', 'FORBIDDEN_SEAT');
+    }
+    await withTransaction(async (client) => {
+      await client.query('UPDATE user_sessions SET active_seat_id = $1 WHERE id = $2', [
+        seatId,
+        req.auth.sessionId,
+      ]);
+      await writeAuditLog(client, {
+        tenantId: req.auth.tenantId,
+        actorUserId: req.auth.user.id,
+        actorSeatId: seatId,
+        actorRole: matched.role,
+        action: 'SEAT_SWITCHED',
+        entityType: 'seats',
+        entityId: seatId,
+        branchId: matched.scope_branch_id || null,
+        regionId: matched.scope_region_id || null,
+        ipAddress: req.ip,
+        payload: { fromSeatId: req.auth.activeSeatId, toSeatId: seatId, seatCode: matched.seat_code },
+      });
+    });
+    res.json({
+      switched: true,
+      activeSeatId: matched.seat_id,
+      activeRole: matched.role,
+      activeSeat: {
+        id: matched.seat_id,
+        seatCode: matched.seat_code,
+        title: matched.seat_title,
+        titleHi: matched.seat_title_hi,
+        role: matched.role,
+        scopeType: matched.scope_type,
+        scopeRegionId: matched.scope_region_id,
+        scopeBranchId: matched.scope_branch_id,
+        branchCode: matched.branch_code,
+        branchName: matched.branch_name,
+        regionCode: matched.region_code,
+        regionName: matched.region_name,
+      },
+    });
+  })
+);
+
+// Request mobile number change OTP (self-service or admin-assisted, PD-19)
+router.post(
+  '/mobile-change/request',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      targetUserId: z.string().uuid().optional(),
+      newPhone: z.string().min(8).max(24),
+    });
+    const body = schema.parse(req.body);
+    const targetUserId = body.targetUserId || req.auth.user.id;
+    const isAdminEditingOther = targetUserId !== req.auth.user.id;
+    if (
+      isAdminEditingOther &&
+      !['SYSTEM_ADMIN', 'HO_SUPERVISOR', 'SUPER_ADMIN'].includes(req.auth.activeRole)
+    ) {
+      throw new AppError(403, 'Only administrators can change another person mobile number', 'FORBIDDEN');
+    }
+
+    const out = await withTransaction(async (client) => {
+      const targetRes = await client.query('SELECT * FROM users WHERE id = $1 AND is_active = true', [
+        targetUserId,
+      ]);
+      const targetUser = targetRes.rows[0];
+      if (!targetUser || (!req.auth.isSuperAdmin && targetUser.tenant_id !== req.auth.tenantId)) {
+        throw new AppError(404, 'Person not found', 'NOT_FOUND');
+      }
+
+      const dupRes = targetUser.tenant_id
+        ? await client.query(
+            `SELECT id, full_name FROM users
+             WHERE tenant_id = $1 AND id <> $2 AND is_active = true
+               AND bcp.normalize_phone(phone) = bcp.normalize_phone($3)`,
+            [targetUser.tenant_id, targetUser.id, body.newPhone]
+          )
+        : await client.query(
+            `SELECT id, full_name FROM users
+             WHERE tenant_id IS NULL AND id <> $1 AND is_active = true
+               AND bcp.normalize_phone(phone) = bcp.normalize_phone($2)`,
+            [targetUser.id, body.newPhone]
+          );
+      if (dupRes.rows[0]) {
+        throw new AppError(
+          409,
+          `Phone number already registered to ${dupRes.rows[0].full_name} in this organization`,
+          'DUPLICATE_PHONE'
+        );
+      }
+
+      const { settings } = await getActiveSettings(client, targetUser.tenant_id || null);
+      const otpCode = generateOtp(6);
+      const expiresAt = new Date(Date.now() + settings.otpExpiryMinutes * 60 * 1000);
+      const ch = await client.query(
+        `INSERT INTO otp_challenges (user_id, identifier, purpose, otp_hash, demo_code, metadata, expires_at)
+         VALUES ($1, $2, 'MOBILE_CHANGE', $3, $4, $5, $6)
+         RETURNING id, expires_at`,
+        [
+          req.auth.user.id,
+          body.newPhone.trim(),
+          hashOtp(otpCode),
+          otpCode,
+          JSON.stringify({ targetUserId: targetUser.id, newPhone: body.newPhone.trim(), oldPhone: targetUser.phone || null }),
+          expiresAt,
+        ]
+      );
+      await createNotification(client, {
+        userId: targetUser.id,
+        tenantId: targetUser.tenant_id || null,
+        eventType: 'OTP',
+        title: 'Mobile Number Change OTP',
+        titleHi: 'मोबाइल नंबर बदलने का ओटीपी',
+        message: `Use OTP ${otpCode} to confirm updating your registered mobile number to ${body.newPhone.trim()}.`,
+        messageHi: `अपना पंजीकृत मोबाइल नंबर ${body.newPhone.trim()} में बदलने की पुष्टि के लिए OTP ${otpCode} दर्ज करें।`,
+        severity: 'URGENT',
+        entityType: 'otp_challenges',
+        entityId: ch.rows[0].id,
+        forceImmediate: true,
+      });
+      return {
+        challengeId: ch.rows[0].id,
+        expiresAt: ch.rows[0].expires_at,
+        targetUserId: targetUser.id,
+        newPhone: body.newPhone.trim(),
+        devOtpHint: env.showDevOtpHint ? otpCode : undefined,
+      };
+    });
+
+    res.json(out);
+  })
+);
+
+router.post(
+  '/mobile-change/confirm',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      challengeId: z.string().uuid(),
+      otp: z.string().min(4).max(10),
+    });
+    const body = schema.parse(req.body);
+
+    const out = await withTransaction(async (client) => {
+      const chRes = await client.query(
+        `SELECT * FROM otp_challenges WHERE id = $1 AND purpose = 'MOBILE_CHANGE'`,
+        [body.challengeId]
+      );
+      const ch = chRes.rows[0];
+      if (!ch || ch.user_id !== req.auth.user.id || ch.consumed_at || new Date(ch.expires_at) <= new Date()) {
+        throw new AppError(400, 'OTP challenge expired or invalid', 'INVALID_OTP');
+      }
+      if (ch.attempts >= 5) {
+        throw new AppError(429, 'Maximum OTP attempts exceeded', 'OTP_LOCKED');
+      }
+      if (ch.otp_hash !== hashOtp(body.otp)) {
+        await client.query('UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = $1', [ch.id]);
+        throw new AppError(400, 'Incorrect OTP code', 'INVALID_OTP');
+      }
+
+      const meta = ch.metadata || {};
+      const targetUserId = meta.targetUserId || req.auth.user.id;
+      const newPhone = meta.newPhone || ch.identifier;
+
+      const uRes = await client.query('SELECT * FROM users WHERE id = $1 FOR UPDATE', [targetUserId]);
+      const targetUser = uRes.rows[0];
+      if (!targetUser) throw new AppError(404, 'Person not found', 'NOT_FOUND');
+
+      await client.query('UPDATE otp_challenges SET consumed_at = NOW() WHERE id = $1', [ch.id]);
+      await client.query('UPDATE users SET phone = $1, updated_at = NOW() WHERE id = $2', [
+        newPhone,
+        targetUser.id,
+      ]);
+
+      const mask = (p) => (p && p.length > 4 ? `${p.slice(0, 2)}****${p.slice(-4)}` : '****');
+      await writeAuditLog(client, {
+        tenantId: targetUser.tenant_id || req.auth.tenantId,
+        actorUserId: req.auth.user.id,
+        actorSeatId: req.auth.activeSeatId,
+        actorRole: req.auth.activeRole,
+        action: 'MOBILE_NUMBER_CHANGED',
+        entityType: 'users',
+        entityId: targetUser.id,
+        ipAddress: req.ip,
+        payload: {
+          targetUserId: targetUser.id,
+          oldPhoneMasked: mask(meta.oldPhone),
+          newPhoneMasked: mask(newPhone),
+        },
+      });
+      return { updated: true, targetUserId: targetUser.id, phone: newPhone };
+    });
+
+    res.json(out);
   })
 );
 

@@ -3,17 +3,154 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import multer from 'multer';
 import { z } from 'zod';
-import { query, withTransaction } from '../db/pool.js';
+import { buildDbScopeFromAuth, query, runWithDbScope, withTransaction } from '../db/pool.js';
 import { env } from '../config/env.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { sha256Hex } from '../utils/crypto.js';
+import { buildSignedEvidenceUrl, verifyEvidenceObjectToken } from '../utils/evidenceSigning.js';
 import { analyzeAndStoreEvidence } from '../services/evidenceService.js';
 import { renderSampleImageBuffer } from '../services/sampleService.js';
 import { getActiveSettings } from '../services/settingsService.js';
 import { writeAuditLog } from '../services/auditService.js';
-import { assertBranchInScope, requireAuth, requireTenantContext } from '../middleware/auth.js';
+import {
+  assertBranchInScope,
+  requireAuth,
+  requireTenantContext,
+  resolveAuthContextFromSession,
+} from '../middleware/auth.js';
 
 const router = express.Router();
+
+// Single-object signed URL streaming MUST precede router.use(requireAuth) so <img src> works
+// cleanly without a Bearer header or query JWT (PD-04).
+router.get(
+  '/:id/file',
+  asyncHandler(async (req, res) => {
+    if (typeof req.query?.token === 'string' && req.query.token.trim()) {
+      throw new AppError(
+        401,
+        'Query string JWT tokens are forbidden; use 15-minute single-object signed URL (?sig=...)',
+        'RAW_JWT_FORBIDDEN'
+      );
+    }
+
+    let auth = null;
+    const authHeader = req.headers.authorization || '';
+    if (authHeader.startsWith('Bearer ')) {
+      await new Promise((resolve, reject) => {
+        requireAuth(req, res, (err) => (err ? reject(err) : resolve()));
+      });
+      auth = req.auth;
+    } else if (typeof req.query?.sig === 'string' && req.query.sig.trim()) {
+      const claims = verifyEvidenceObjectToken(req.query.sig.trim(), req.params.id);
+      if (!claims) {
+        throw new AppError(401, 'Invalid or expired single-object evidence signature', 'INVALID_EVIDENCE_SIGNATURE');
+      }
+      const uRes = await query(
+        `SELECT u.id AS user_id, u.employee_code, u.full_name, u.full_name_hi, u.email, u.phone,
+                u.is_active AS user_active, u.preferred_language, u.allow_multi_seat, u.offline_wipe_after,
+                u.tenant_id AS user_tenant_id, u.is_super_admin,
+                t.code AS tenant_code, t.name AS tenant_name, t.name_hi AS tenant_name_hi, t.status AS tenant_status
+         FROM users u
+         LEFT JOIN tenants t ON t.id = u.tenant_id
+         WHERE u.id = $1`,
+        [claims.uid]
+      );
+      const uRow = uRes.rows[0];
+      if (!uRow) {
+        throw new AppError(401, 'Signer account no longer active', 'UNAUTHORIZED');
+      }
+      auth = await resolveAuthContextFromSession(
+        {
+          id: null,
+          token_jti: null,
+          device_id: null,
+          mfa_verified: true,
+          active_seat_id: claims.sid || null,
+          ...uRow,
+        },
+        {
+          requestedSeat: claims.sid || null,
+          headerTenantId: uRow.is_super_admin ? claims.tid : null,
+          ipAddress: req.ip,
+          userAgent: req.headers['user-agent'] || '',
+        }
+      );
+      if (auth.tenantId !== claims.tid) {
+        throw new AppError(404, 'Evidence file not found', 'NOT_FOUND');
+      }
+    } else {
+      throw new AppError(401, 'Signed URL (?sig=...) or Bearer token required', 'UNAUTHORIZED');
+    }
+
+    if (!auth?.tenantId) {
+      throw new AppError(404, 'Evidence file not found', 'NOT_FOUND');
+    }
+
+    const dbScope = buildDbScopeFromAuth(auth);
+    const { ev, buf } = await runWithDbScope(dbScope, async () => {
+      const evRes = await query(
+        `SELECT ef.*, b.region_id, b.code AS branch_code
+         FROM evidence_files ef
+         JOIN branches b ON b.id = ef.branch_id
+         WHERE ef.id = $1`,
+        [req.params.id]
+      );
+      const evRow = evRes.rows[0];
+      if (!evRow) throw new AppError(404, 'Evidence file not found', 'NOT_FOUND');
+      if (evRow.evidence_status !== 'VERIFIED') {
+        throw new AppError(403, 'Quarantined or rejected evidence cannot be served', 'EVIDENCE_NOT_VERIFIED');
+      }
+      await assertBranchInScope(auth, evRow.branch_id);
+
+      const absPath = path.join(env.uploadDir, evRow.storage_path);
+      let fileBuf = await fs.readFile(absPath).catch(() => null);
+      if (!fileBuf) {
+        const blobRes = await query('SELECT file_bytes FROM evidence_blobs WHERE evidence_id = $1', [evRow.id]);
+        if (blobRes.rows[0]?.file_bytes) {
+          fileBuf = Buffer.isBuffer(blobRes.rows[0].file_bytes)
+            ? blobRes.rows[0].file_bytes
+            : Buffer.from(blobRes.rows[0].file_bytes);
+          await fs.mkdir(path.dirname(absPath), { recursive: true }).catch(() => {});
+          await fs.writeFile(absPath, fileBuf).catch(() => {});
+        }
+      }
+      if (!fileBuf && evRow.mime_type?.startsWith('image/')) {
+        fileBuf = await renderSampleImageBuffer({
+          title: `${evRow.branch_code || 'BRANCH'} • ${evRow.file_name}`,
+          subtitle: `Verified Evidence (${evRow.sha256_hash.slice(0, 12)}...)`,
+          badgeColor: evRow.has_flags ? '#B91C1C' : '#0F766E',
+          stamp: `${evRow.branch_code || ''} | ${evRow.captured_at ? new Date(evRow.captured_at).toISOString().slice(0, 19) : ''} | ${evRow.latitude ?? ''},${evRow.longitude ?? ''}`,
+        });
+      }
+      if (!fileBuf) throw new AppError(404, 'Stored evidence file missing on disk', 'FILE_MISSING');
+
+      await withTransaction((client) =>
+        writeAuditLog(client, {
+          tenantId: evRow.tenant_id,
+          actorUserId: auth.user.id,
+          actorSeatId: auth.activeSeatId,
+          actorRole: auth.activeRole,
+          action: 'EVIDENCE_VIEWED',
+          entityType: 'evidence_files',
+          entityId: evRow.id,
+          branchId: evRow.branch_id,
+          regionId: evRow.region_id,
+          ipAddress: req.ip,
+          payload: { fileName: evRow.file_name, sha256: evRow.sha256_hash },
+        })
+      );
+
+      return { ev: evRow, buf: fileBuf };
+    });
+
+    res.setHeader('Content-Type', ev.mime_type);
+    res.setHeader('Content-Disposition', `inline; filename="${ev.file_name}"`);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.send(buf);
+  })
+);
+
 router.use(requireAuth, requireTenantContext);
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -71,6 +208,7 @@ router.post(
         recordVersionId: req.body.recordVersionId || null,
         auditorObservationId: req.body.auditorObservationId || null,
         uploadedBy: req.auth.user.id,
+        uploadedBySeatId: req.auth.activeSeatId,
         actorRole: req.auth.activeRole,
         latitude:
           req.body.latitude !== undefined && req.body.latitude !== ''
@@ -102,7 +240,20 @@ router.post(
       });
     }
 
-    res.status(201).json(out);
+    const signedUrl = out.evidence?.id
+      ? buildSignedEvidenceUrl({
+          evidenceId: out.evidence.id,
+          tenantId: req.auth.tenantId,
+          userId: req.auth.user.id,
+          seatId: req.auth.activeSeatId,
+        })
+      : null;
+
+    res.status(201).json({
+      ...out,
+      signedUrl,
+      evidence: out.evidence ? { ...out.evidence, signedUrl } : out.evidence,
+    });
   })
 );
 
@@ -244,6 +395,7 @@ router.post(
         recordId: meta.recordId || null,
         recordVersionId: meta.recordVersionId || null,
         uploadedBy: req.auth.user.id,
+        uploadedBySeatId: req.auth.activeSeatId,
         actorRole: req.auth.activeRole,
         latitude: meta.latitude ?? null,
         longitude: meta.longitude ?? null,
@@ -271,7 +423,20 @@ router.post(
       });
     }
 
-    res.status(201).json(out);
+    const signedUrl = out.evidence?.id
+      ? buildSignedEvidenceUrl({
+          evidenceId: out.evidence.id,
+          tenantId: req.auth.tenantId,
+          userId: req.auth.user.id,
+          seatId: req.auth.activeSeatId,
+        })
+      : null;
+
+    res.status(201).json({
+      ...out,
+      signedUrl,
+      evidence: out.evidence ? { ...out.evidence, signedUrl } : out.evidence,
+    });
   })
 );
 
@@ -319,7 +484,39 @@ router.get(
   })
 );
 
-// 4. Evidence Metadata
+// 4. Short-lived 15-min Single-Object Signed URL Endpoint (PD-04)
+async function handleSignedUrlRequest(req, res) {
+  const evRes = await query(
+    `SELECT id, branch_id, tenant_id, file_name, mime_type, evidence_status
+     FROM evidence_files
+     WHERE id = $1`,
+    [req.params.id]
+  );
+  const ev = evRes.rows[0];
+  if (!ev) throw new AppError(404, 'Evidence file not found', 'NOT_FOUND');
+  await assertBranchInScope(req.auth, ev.branch_id);
+  if (ev.evidence_status !== 'VERIFIED') {
+    throw new AppError(403, 'Quarantined or rejected evidence cannot be accessed', 'EVIDENCE_NOT_VERIFIED');
+  }
+  const signedUrl = buildSignedEvidenceUrl({
+    evidenceId: ev.id,
+    tenantId: req.auth.tenantId,
+    userId: req.auth.user.id,
+    seatId: req.auth.activeSeatId,
+    ttlSeconds: 900,
+  });
+  res.json({
+    evidenceId: ev.id,
+    signedUrl,
+    expiresInSeconds: 900,
+    expiresAt: new Date(Date.now() + 900 * 1000).toISOString(),
+  });
+}
+
+router.get('/:id/signed-url', requireAuth, asyncHandler(handleSignedUrlRequest));
+router.post('/:id/signed-url', requireAuth, asyncHandler(handleSignedUrlRequest));
+
+// 5. Evidence Metadata
 router.get(
   '/:id',
   requireAuth,
@@ -335,72 +532,16 @@ router.get(
     const ev = evRes.rows[0];
     if (!ev) throw new AppError(404, 'Evidence file not found', 'NOT_FOUND');
     await assertBranchInScope(req.auth, ev.branch_id);
-    res.json({ evidence: ev });
-  })
-);
-
-// 5. Stream Verified Evidence File (Disk -> evidence_blobs fallback -> Rendered sample fallback)
-router.get(
-  '/:id/file',
-  requireAuth,
-  asyncHandler(async (req, res) => {
-    const evRes = await query(
-      `SELECT ef.*, b.region_id, b.code AS branch_code
-       FROM evidence_files ef
-       JOIN branches b ON b.id = ef.branch_id
-       WHERE ef.id = $1`,
-      [req.params.id]
-    );
-    const ev = evRes.rows[0];
-    if (!ev) throw new AppError(404, 'Evidence file not found', 'NOT_FOUND');
-    if (ev.evidence_status !== 'VERIFIED') {
-      throw new AppError(403, 'Quarantined or rejected evidence cannot be served', 'EVIDENCE_NOT_VERIFIED');
-    }
-    await assertBranchInScope(req.auth, ev.branch_id);
-
-    const absPath = path.join(env.uploadDir, ev.storage_path);
-    let buf = await fs.readFile(absPath).catch(() => null);
-    if (!buf) {
-      const blobRes = await query(
-        'SELECT file_bytes FROM evidence_blobs WHERE evidence_id = $1',
-        [ev.id]
-      );
-      if (blobRes.rows[0]?.file_bytes) {
-        buf = Buffer.isBuffer(blobRes.rows[0].file_bytes)
-          ? blobRes.rows[0].file_bytes
-          : Buffer.from(blobRes.rows[0].file_bytes);
-        await fs.mkdir(path.dirname(absPath), { recursive: true }).catch(() => {});
-        await fs.writeFile(absPath, buf).catch(() => {});
-      }
-    }
-    if (!buf && ev.mime_type?.startsWith('image/')) {
-      buf = await renderSampleImageBuffer({
-        title: `${ev.branch_code || 'BRANCH'} • ${ev.file_name}`,
-        subtitle: `Verified Evidence (${ev.sha256_hash.slice(0, 12)}...)`,
-        badgeColor: ev.has_flags ? '#B91C1C' : '#0F766E',
-        stamp: `${ev.branch_code || ''} | ${ev.captured_at ? new Date(ev.captured_at).toISOString().slice(0, 19) : ''} | ${ev.latitude ?? ''},${ev.longitude ?? ''}`,
-      });
-    }
-    if (!buf) throw new AppError(404, 'Stored evidence file missing on disk', 'FILE_MISSING');
-
-    await withTransaction((client) =>
-      writeAuditLog(client, {
-        tenantId: ev.tenant_id,
-        actorUserId: req.auth.user.id,
-        actorRole: req.auth.activeRole,
-        action: 'EVIDENCE_VIEWED',
-        entityType: 'evidence_files',
-        entityId: ev.id,
-        branchId: ev.branch_id,
-        regionId: ev.region_id,
-        ipAddress: req.ip,
-        payload: { fileName: ev.file_name, sha256: ev.sha256_hash },
-      })
-    );
-
-    res.setHeader('Content-Type', ev.mime_type);
-    res.setHeader('Content-Disposition', `inline; filename="${ev.file_name}"`);
-    res.send(buf);
+    const signedUrl =
+      ev.evidence_status === 'VERIFIED'
+        ? buildSignedEvidenceUrl({
+            evidenceId: ev.id,
+            tenantId: req.auth.tenantId,
+            userId: req.auth.user.id,
+            seatId: req.auth.activeSeatId,
+          })
+        : null;
+    res.json({ evidence: { ...ev, signedUrl } });
   })
 );
 

@@ -8,6 +8,7 @@ import { evaluateApplicability, SUPPORTED_FIELD_TYPES } from '../utils/rulesEngi
 import { writeAuditLog } from '../services/auditService.js';
 import { notifyRoleUsers } from '../services/notificationService.js';
 import { syncRegisterForParameterVersion } from '../services/registerSyncService.js';
+import { generateStandardWorkbookBuffer } from '../services/excelExportService.js';
 import { requireAuth, requireRoles, requireTenantContext } from '../middleware/auth.js';
 
 const router = express.Router();
@@ -20,6 +21,8 @@ const fieldSchemaZod = z.object({
   labelHi: z.string().optional().default(''),
   type: z.enum(SUPPORTED_FIELD_TYPES),
   required: z.boolean().default(true),
+  captureMode: z.enum(['RECURRING', 'ONE_TIME']).optional().default('RECURRING'),
+  prefillSource: z.string().optional().default(''),
   options: z.array(z.string()).optional().default([]),
   helpText: z.string().optional().default(''),
 });
@@ -526,7 +529,7 @@ router.post(
   })
 );
 
-// 10. Spreadsheet Export (.xlsx)
+// 10. Spreadsheet Export (.xlsx) — Universal Section 5 Standard (PD-30..32)
 router.get(
   '/export.xlsx',
   requireAuth,
@@ -542,46 +545,57 @@ router.get(
       [req.auth.tenantId]
     );
 
-    const wb = new ExcelJS.Workbook();
-    const ws = wb.addWorksheet('Parameter Master');
-    ws.addRow([
-      'code',
-      'category',
-      'category_hi',
-      'title',
-      'title_hi',
-      'rbi_circular_ref',
-      'is_critical',
-      'weight',
-      'refresh_period_days',
-      'status',
-      'version_number',
-      'fields_schema_json',
-      'applicability_rules_json',
-    ]).font = { bold: true };
+    const built = await generateStandardWorkbookBuffer([
+      {
+        sheetName: 'Parameter Master',
+        bankName: req.auth.activeTenant?.name || 'Branch Compliance Portal',
+        reportTitle: 'Parameter Master Configuration Export',
+        auth: req.auth,
+        filtersSummary: 'Statuses: ACTIVE, DRAFT, PENDING_APPROVAL',
+        asOnDate: new Date(),
+        columns: [
+          { header: 'code', width: 16 },
+          { header: 'category', width: 22 },
+          { header: 'category_hi', width: 22 },
+          { header: 'title', width: 32 },
+          { header: 'title_hi', width: 32 },
+          { header: 'circular_ref', width: 22 },
+          { header: 'is_critical', width: 12 },
+          { header: 'weight', type: 'number', width: 10 },
+          { header: 'refresh_period_days', type: 'int', width: 18 },
+          { header: 'status', width: 18 },
+          { header: 'version_number', type: 'int', width: 14 },
+          { header: 'one_time_fields_count', type: 'int', width: 20 },
+          { header: 'fields_schema_json', width: 48 },
+          { header: 'applicability_rules_json', width: 40 },
+        ],
+        rows: rows.map((r) => {
+          const schemaArr = Array.isArray(r.fields_schema) ? r.fields_schema : [];
+          const oneTimeCnt = schemaArr.filter((f) => f?.captureMode === 'ONE_TIME').length;
+          return [
+            r.code,
+            r.category,
+            r.category_hi,
+            r.title,
+            r.title_hi,
+            r.rbi_circular_ref,
+            r.is_critical ? 'TRUE' : 'FALSE',
+            Number(r.weight),
+            Number(r.refresh_period_days),
+            r.status,
+            Number(r.version_number),
+            oneTimeCnt,
+            JSON.stringify(r.fields_schema),
+            JSON.stringify(r.applicability_rules),
+          ];
+        }),
+      },
+    ]);
 
-    for (const r of rows) {
-      ws.addRow([
-        r.code,
-        r.category,
-        r.category_hi,
-        r.title,
-        r.title_hi,
-        r.rbi_circular_ref,
-        r.is_critical ? 'TRUE' : 'FALSE',
-        Number(r.weight),
-        r.refresh_period_days,
-        r.status,
-        r.version_number,
-        JSON.stringify(r.fields_schema),
-        JSON.stringify(r.applicability_rules),
-      ]);
-    }
-
-    const buf = Buffer.from(await wb.xlsx.writeBuffer());
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename="parameter-master.xlsx"');
-    res.send(buf);
+    res.setHeader('X-Export-Hash', built.sha256);
+    res.send(built.buffer);
   })
 );
 
@@ -599,14 +613,28 @@ router.post(
     const ws = wb.worksheets[0];
     if (!ws) throw new AppError(400, 'Empty workbook', 'EMPTY_WORKBOOK');
 
-    const headers = [];
-    ws.getRow(1).eachCell((cell, colNumber) => {
-      headers[colNumber] = String(cell.value || '').trim().toLowerCase();
-    });
+    let headerRowIdx = 1;
+    let headers = [];
+    for (let r = 1; r <= Math.min(10, ws.rowCount); r += 1) {
+      const candidate = [];
+      ws.getRow(r).eachCell((cell, colNumber) => {
+        candidate[colNumber] = String(cell.value || '').trim().toLowerCase();
+      });
+      if (candidate.includes('code') && candidate.includes('title')) {
+        headerRowIdx = r;
+        headers = candidate;
+        break;
+      }
+    }
+    if (headers.length === 0) {
+      ws.getRow(1).eachCell((cell, colNumber) => {
+        headers[colNumber] = String(cell.value || '').trim().toLowerCase();
+      });
+    }
 
     const draftsCreated = [];
     await withTransaction(async (client) => {
-      for (let rowIdx = 2; rowIdx <= ws.rowCount; rowIdx += 1) {
+      for (let rowIdx = headerRowIdx + 1; rowIdx <= ws.rowCount; rowIdx += 1) {
         const row = ws.getRow(rowIdx);
         const obj = {};
         row.eachCell((cell, colNumber) => {

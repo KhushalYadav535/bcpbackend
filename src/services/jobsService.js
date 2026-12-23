@@ -1,4 +1,4 @@
-import { query, withTransaction } from '../db/pool.js';
+import { query, runWithDbScope, withTransaction } from '../db/pool.js';
 import { getActiveSettings } from './settingsService.js';
 import { notifyRoleUsers } from './notificationService.js';
 import { writeAuditLog, createOrUpdateDailyAnchor } from './auditService.js';
@@ -28,22 +28,30 @@ export async function runComplianceHousekeeping(targetTenantId = null) {
     ? await query("SELECT id FROM tenants WHERE id = $1::uuid AND status = 'ACTIVE'", [targetTenantId])
     : await query("SELECT id FROM tenants WHERE status = 'ACTIVE'");
 
-  await withTransaction(async (client) => {
-    for (const { id: tenantId } of tenantsRes.rows) {
-      const { settings } = await getActiveSettings(client, tenantId);
+  for (const { id: tenantId } of tenantsRes.rows) {
+    await runWithDbScope(
+      { tenantId, scopeType: 'BANK', regionId: '', branchIds: '', isPlatformAdmin: 'false' },
+      async () => {
+        await withTransaction(async (client) => {
+          const { settings } = await getActiveSettings(client, tenantId);
 
-      // 1. Due for refresh & automatic reminders (scoped strictly to tenant)
-      const refreshRes = await client.query(
-        `SELECT cr.*, b.region_id, b.code AS branch_code, p.code AS parameter_code,
-                (cr.refresh_due_date - CURRENT_DATE)::int AS days_remaining
-         FROM compliance_records cr
-         JOIN branches b ON b.id = cr.branch_id
-         JOIN parameters p ON p.id = cr.parameter_id
-         WHERE cr.tenant_id = $1::uuid
-           AND cr.refresh_due_date IS NOT NULL
-           AND cr.lifecycle_status IN ('ACCEPTED', 'ACCEPTED_WITH_OBSERVATION')`,
-        [tenantId]
-      );
+          // 1. Due for refresh & automatic reminders (skip 100%-ONE_TIME parameters per PD-38)
+          const refreshRes = await client.query(
+            `SELECT cr.*, b.region_id, b.code AS branch_code, p.code AS parameter_code,
+                    (cr.refresh_due_date - CURRENT_DATE)::int AS days_remaining
+             FROM compliance_records cr
+             JOIN branches b ON b.id = cr.branch_id
+             JOIN parameters p ON p.id = cr.parameter_id
+             JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
+             WHERE cr.tenant_id = $1::uuid
+               AND cr.refresh_due_date IS NOT NULL
+               AND cr.lifecycle_status IN ('ACCEPTED', 'ACCEPTED_WITH_OBSERVATION')
+               AND EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(pv.fields_schema) f
+                 WHERE COALESCE(f->>'captureMode', 'RECURRING') <> 'ONE_TIME'
+               )`,
+            [tenantId]
+          );
 
       for (const rec of refreshRes.rows) {
         const daysLeft = rec.days_remaining;
@@ -216,8 +224,8 @@ export async function runComplianceHousekeeping(targetTenantId = null) {
       );
       for (const sched of schedRes.rows) {
         await client.query(
-          `INSERT INTO report_jobs (tenant_id, report_type, format, params, requested_by, status)
-           VALUES ($1, $2, $3, $4, $5, 'QUEUED')`,
+          `INSERT INTO report_jobs (tenant_id, report_type, format, params, requested_by, scope_role, scope_region_id, scope_branch_ids, status)
+           VALUES ($1, $2, $3, $4, $5, 'HO_SUPERVISOR', NULL, NULL, 'QUEUED')`,
           [tenantId, sched.report_type, sched.format, JSON.stringify(sched.params || {}), sched.created_by]
         );
         const interval =
@@ -234,28 +242,24 @@ export async function runComplianceHousekeeping(targetTenantId = null) {
         );
         summary.scheduledReportsQueued += 1;
       }
-    }
-  });
+        });
 
-  const queuedJobs = targetTenantId
-    ? await query(
-        "SELECT id FROM report_jobs WHERE tenant_id = $1::uuid AND status = 'QUEUED' ORDER BY created_at ASC LIMIT 10",
-        [targetTenantId]
-      )
-    : await query(
-        "SELECT id FROM report_jobs WHERE status = 'QUEUED' ORDER BY created_at ASC LIMIT 10"
-      );
-  for (const j of queuedJobs.rows) {
-    try {
-      await processReportJob(j.id);
-      summary.reportsProcessed += 1;
-    } catch (err) {
-      console.error(`[jobs] Report job ${j.id} failed:`, err.message);
-    }
-  }
+        const queuedJobs = await query(
+          "SELECT id FROM report_jobs WHERE tenant_id = $1::uuid AND status = 'QUEUED' ORDER BY created_at ASC LIMIT 10",
+          [tenantId]
+        );
+        for (const j of queuedJobs.rows) {
+          try {
+            await processReportJob(j.id);
+            summary.reportsProcessed += 1;
+          } catch (err) {
+            console.error(`[jobs] Report job ${j.id} failed:`, err.message);
+          }
+        }
 
-  for (const { id: tenantId } of tenantsRes.rows) {
-    await createOrUpdateDailyAnchor(undefined, tenantId);
+        await createOrUpdateDailyAnchor(undefined, tenantId);
+      }
+    );
   }
   if (!targetTenantId) {
     await createOrUpdateDailyAnchor(undefined, null);

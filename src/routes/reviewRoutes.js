@@ -5,7 +5,9 @@ import { asyncHandler, AppError } from '../utils/errors.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { notifyRoleUsers } from '../services/notificationService.js';
 import { getActiveSettings } from '../services/settingsService.js';
+import { syncRegisterForBranch } from '../services/registerSyncService.js';
 import { enforceIdempotency } from '../middleware/idempotency.js';
+import { buildSignedEvidenceUrl } from '../utils/evidenceSigning.js';
 import {
   assertBranchInScope,
   buildBranchScopeClause,
@@ -81,7 +83,25 @@ router.get(
     );
 
     const hasMore = rowsRes.rows.length > limit;
-    const items = hasMore ? rowsRes.rows.slice(0, limit) : rowsRes.rows;
+    const rawItems = hasMore ? rowsRes.rows.slice(0, limit) : rowsRes.rows;
+    const addSigned = (list) =>
+      (Array.isArray(list) ? list : []).map((ev) => ({
+        ...ev,
+        signedUrl:
+          ev?.id && ev?.evidence_status === 'VERIFIED'
+            ? buildSignedEvidenceUrl({
+                evidenceId: ev.id,
+                tenantId: req.auth.tenantId,
+                userId: req.auth.user.id,
+                seatId: req.auth.activeSeatId,
+              })
+            : null,
+      }));
+    const items = rawItems.map((it) => ({
+      ...it,
+      latest_evidence: addSigned(it.latest_evidence),
+      last_accepted_evidence: addSigned(it.last_accepted_evidence),
+    }));
 
     res.json({
       queue: items,
@@ -98,9 +118,12 @@ router.get(
 
 async function applyRoDecision(client, { req, recordId, decisionType, reasonCode, comment }) {
   const recRes = await client.query(
-    `SELECT cr.*, b.region_id, b.code AS branch_code, p.code AS parameter_code, pv.refresh_period_days
+    `SELECT cr.*, b.region_id, b.code AS branch_code, b.name AS branch_name, b.address AS branch_address,
+            b.attributes AS branch_attributes, r.code AS region_code,
+            p.code AS parameter_code, pv.refresh_period_days, pv.fields_schema
      FROM compliance_records cr
      JOIN branches b ON b.id = cr.branch_id
+     JOIN regions r ON r.id = b.region_id
      JOIN parameters p ON p.id = cr.parameter_id
      JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
      WHERE cr.id = $1 FOR UPDATE`,
@@ -124,11 +147,14 @@ async function applyRoDecision(client, { req, recordId, decisionType, reasonCode
   }
 
   const { settings } = await getActiveSettings(client, rec.tenant_id);
-  const refreshDays = rec.refresh_period_days || settings.refreshDaysDefault || 90;
+  const refreshDays =
+    rec.refresh_period_days !== null && rec.refresh_period_days !== undefined
+      ? Number(rec.refresh_period_days)
+      : settings.refreshDaysDefault || 90;
 
   // Execute sanctioned DB transition function bcp.decide_version(...)
   const decRes = await client.query(
-    `SELECT * FROM bcp.decide_version($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, $6::text, $7::int)`,
+    `SELECT * FROM bcp.decide_version($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, $6::text, $7::int, $8::uuid)`,
     [
       rec.id,
       req.auth.user.id,
@@ -137,12 +163,79 @@ async function applyRoDecision(client, { req, recordId, decisionType, reasonCode
       reasonCode || null,
       comment || '',
       refreshDays,
+      req.auth.activeSeatId || null,
     ]
   );
   const txRow = decRes.rows[0];
   const decisionRow = (
     await client.query('SELECT * FROM record_decisions WHERE id = $1', [txRow.decision_id])
   ).rows[0];
+
+  // PD-41: If accepted submission updated a Branch Master prefill ONE_TIME field, sync Branch Master & register!
+  if (decisionType !== 'RETURN') {
+    const verRow = (
+      await client.query('SELECT * FROM record_versions WHERE id = $1', [rec.latest_version_id])
+    ).rows[0];
+    const schemaFields = Array.isArray(rec.fields_schema) ? rec.fields_schema : [];
+    const responses = verRow?.field_responses || {};
+    const branchUpdates = {};
+    const attrUpdates = {};
+
+    for (const f of schemaFields) {
+      if ((f.captureMode || 'RECURRING') !== 'ONE_TIME' || !f.prefillSource) continue;
+      if (responses[f.key] === undefined || responses[f.key] === null) continue;
+      const newVal = String(responses[f.key]).trim();
+      if (!newVal) continue;
+      if (f.prefillSource === 'branch.name' && newVal !== rec.branch_name) branchUpdates.name = newVal;
+      else if (f.prefillSource === 'branch.code' && newVal !== rec.branch_code) branchUpdates.code = newVal;
+      else if (f.prefillSource === 'branch.address' && newVal !== (rec.branch_address || '')) branchUpdates.address = newVal;
+      else if (f.prefillSource.startsWith('branch.attributes.')) {
+        const ak = f.prefillSource.slice('branch.attributes.'.length);
+        if ((rec.branch_attributes || {})[ak] !== responses[f.key]) attrUpdates[ak] = responses[f.key];
+      }
+    }
+
+    if (Object.keys(branchUpdates).length > 0 || Object.keys(attrUpdates).length > 0) {
+      const nextAttrs = { ...(rec.branch_attributes || {}), ...attrUpdates };
+      const updB = await client.query(
+        `UPDATE branches
+         SET name = COALESCE($2, name),
+             code = COALESCE($3, code),
+             address = COALESCE($4, address),
+             attributes = $5,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [
+          rec.branch_id,
+          branchUpdates.name || null,
+          branchUpdates.code || null,
+          branchUpdates.address !== undefined ? branchUpdates.address : null,
+          JSON.stringify(nextAttrs),
+        ]
+      );
+      if (updB.rows[0]) {
+        await syncRegisterForBranch(client, {
+          branch: { ...updB.rows[0], region_code: rec.region_code },
+          actorUserId: req.auth.user.id,
+          actorRole: req.auth.activeRole,
+        });
+        await writeAuditLog(client, {
+          tenantId: rec.tenant_id,
+          actorUserId: req.auth.user.id,
+          actorSeatId: req.auth.activeSeatId,
+          actorRole: req.auth.activeRole,
+          action: 'BRANCH_MASTER_SYNCED_FROM_ONE_TIME',
+          entityType: 'branches',
+          entityId: rec.branch_id,
+          branchId: rec.branch_id,
+          regionId: rec.region_id,
+          ipAddress: req.ip,
+          payload: { branchUpdates, attrUpdates, triggerRecordId: rec.id },
+        });
+      }
+    }
+  }
 
   await notifyRoleUsers(client, {
     tenantId: rec.tenant_id,
@@ -184,6 +277,7 @@ async function applyRoDecision(client, { req, recordId, decisionType, reasonCode
   await writeAuditLog(client, {
     tenantId: rec.tenant_id,
     actorUserId: req.auth.user.id,
+    actorSeatId: req.auth.activeSeatId,
     actorRole: req.auth.activeRole,
     action: `RO_DECISION_${decisionType}`,
     entityType: 'record_decisions',
@@ -306,8 +400,8 @@ router.post(
       await assertBranchInScope(req.auth, rec.branch_id, client);
 
       const supRes = await client.query(
-        `SELECT * FROM bcp.ho_supervise($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::text)`,
-        [rec.id, req.auth.user.id, req.auth.activeRole, action, note]
+        `SELECT * FROM bcp.ho_supervise($1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::text, $6::uuid)`,
+        [rec.id, req.auth.user.id, req.auth.activeRole, action, note, req.auth.activeSeatId || null]
       );
       const txRow = supRes.rows[0];
       const decRow = (
@@ -404,14 +498,19 @@ router.post(
         `SELECT cr.id, cr.branch_id
          FROM compliance_records cr
          JOIN branches b ON b.id = cr.branch_id
-         WHERE ${conds.join(' AND ')}`,
+         JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
+         WHERE ${conds.join(' AND ')}
+           AND EXISTS (
+             SELECT 1 FROM jsonb_array_elements(pv.fields_schema) f
+             WHERE COALESCE(f->>'captureMode', 'RECURRING') <> 'ONE_TIME'
+           )`,
         params
       );
 
       for (const rec of targetRes.rows) {
         await client.query(
-          `SELECT bcp.ho_supervise($1::uuid, $2::uuid, $3::varchar, 'HO_REQUEST_REFRESH', $4::text)`,
-          [rec.id, req.auth.user.id, req.auth.activeRole, note]
+          `SELECT bcp.ho_supervise($1::uuid, $2::uuid, $3::varchar, 'HO_REQUEST_REFRESH', $4::text, $5::uuid)`,
+          [rec.id, req.auth.user.id, req.auth.activeRole, note, req.auth.activeSeatId || null]
         );
       }
 

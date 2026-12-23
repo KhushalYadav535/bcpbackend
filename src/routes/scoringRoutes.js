@@ -8,10 +8,12 @@ import {
 } from '../services/scoringService.js';
 import {
   assertBranchInScope,
+  assertRegionInScope,
   buildBranchScopeClause,
   requireAuth,
   requireTenantContext,
 } from '../middleware/auth.js';
+import { buildSignedEvidenceUrl } from '../utils/evidenceSigning.js';
 
 const router = express.Router();
 
@@ -23,6 +25,10 @@ router.get(
   asyncHandler(async (req, res) => {
     const asOf = req.query.asOf ? new Date(String(req.query.asOf)).toISOString() : new Date().toISOString();
     const regionId = req.query.regionId ? String(req.query.regionId) : null;
+    if (regionId) {
+      await assertRegionInScope(req.auth, regionId);
+    }
+    const effectiveRegionId = regionId || (req.auth.activeRole === 'RO_CHECKER' ? req.auth.regionId : null);
 
     const params = [];
     const scope = buildBranchScopeClause(req.auth, 'b', params);
@@ -35,7 +41,7 @@ router.get(
     const dashboard = await computeScopeDashboardScores({
       tenantId: req.auth.tenantId,
       branchIds: scopedBranchIds,
-      regionId,
+      regionId: effectiveRegionId,
       asOf,
       includeBranchCategories: false,
     });
@@ -88,10 +94,26 @@ router.get(
       [branchId]
     );
 
+    const drillDownRecords = drillRes.rows.map((r) => ({
+      ...r,
+      evidence: (Array.isArray(r.evidence) ? r.evidence : []).map((ev) => ({
+        ...ev,
+        signedUrl:
+          ev?.id && ev?.evidence_status === 'VERIFIED'
+            ? buildSignedEvidenceUrl({
+                evidenceId: ev.id,
+                tenantId: req.auth.tenantId,
+                userId: req.auth.user.id,
+                seatId: req.auth.activeSeatId,
+              })
+            : null,
+      })),
+    }));
+
     res.json({
       branch: branchRes.rows[0],
       score,
-      drillDownRecords: drillRes.rows,
+      drillDownRecords,
     });
   })
 );
