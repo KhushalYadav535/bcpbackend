@@ -357,6 +357,7 @@ router.get(
         { header: 'Submitted At', type: 'datetime', width: 18 },
         { header: 'Due Refresh', width: 12 },
         { header: 'Refresh Due Date', type: 'date', width: 14 },
+        { header: 'Portal Link', width: 28 },
       ];
       rows = dataRes.rows.map((r) => [
         { text: r.record_code, hyperlink: buildPortalRecordUrl(r.id) },
@@ -373,6 +374,7 @@ router.get(
         r.last_submitted_at ? new Date(r.last_submitted_at) : '',
         r.due_for_refresh ? 'YES' : 'NO',
         r.refresh_due_date ? new Date(r.refresh_due_date) : '',
+        { text: `Open ${r.record_code}`, hyperlink: buildPortalRecordUrl(r.id) },
       ]);
     } else if (mod === 'scoreboard') {
       const params = [];

@@ -130,18 +130,24 @@ export async function createFieldChangeRequestHandler(req, res) {
     }
 
     const lockedMap = rec.locked_one_time_fields || {};
+    const attrVal =
+      typeof fieldDef.prefillSource === 'string' && fieldDef.prefillSource.startsWith('branch.attributes.')
+        ? (rec.branch_attributes || {})[fieldDef.prefillSource.slice('branch.attributes.'.length)]
+        : undefined;
     const currentValue =
       lockedMap[body.fieldKey] !== undefined
         ? lockedMap[body.fieldKey]
-        : fieldDef.prefillSource === 'region.name'
-          ? rec.region_name
-          : fieldDef.prefillSource === 'branch.name'
-            ? rec.branch_name
-            : fieldDef.prefillSource === 'branch.code'
-              ? rec.branch_code
-              : fieldDef.prefillSource === 'branch.address'
-                ? rec.branch_address
-                : null;
+        : attrVal !== undefined
+          ? attrVal
+          : fieldDef.prefillSource === 'region.name'
+            ? rec.region_name
+            : fieldDef.prefillSource === 'branch.name'
+              ? rec.branch_name
+              : fieldDef.prefillSource === 'branch.code'
+                ? rec.branch_code
+                : fieldDef.prefillSource === 'branch.address'
+                  ? rec.branch_address
+                  : null;
 
     if (body.supportingEvidenceId) {
       const evRes = await client.query(

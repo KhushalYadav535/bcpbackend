@@ -171,17 +171,22 @@ export async function resolveAuthContextFromSession(session, { requestedSeat = n
   }
 
   let auditorBranchIds = [];
+  let auditorBranches = [];
   if (seats.some((r) => r.role === 'AUDITOR') && effectiveTenantId) {
     const audRes = await query(
-      `SELECT branch_id FROM auditor_assignments
-       WHERE auditor_user_id = $1
-         AND tenant_id = $2
-         AND is_active = true
-         AND valid_from <= CURRENT_DATE
-         AND valid_to >= CURRENT_DATE`,
+      `SELECT aa.branch_id, b.code AS branch_code, b.name AS branch_name
+       FROM auditor_assignments aa
+       JOIN branches b ON b.id = aa.branch_id
+       WHERE aa.auditor_user_id = $1
+         AND aa.tenant_id = $2
+         AND aa.is_active = true
+         AND aa.valid_from <= CURRENT_DATE
+         AND aa.valid_to >= CURRENT_DATE
+       ORDER BY b.code`,
       [session.user_id, effectiveTenantId]
     );
     auditorBranchIds = audRes.rows.map((r) => r.branch_id);
+    auditorBranches = audRes.rows.map((r) => ({ id: r.branch_id, code: r.branch_code, name: r.branch_name }));
   }
 
   let regionId = null;
@@ -243,6 +248,7 @@ export async function resolveAuthContextFromSession(session, { requestedSeat = n
     regionId,
     allowedBranchIds,
     auditorBranchIds,
+    auditorBranches,
     ipAddress,
     userAgent,
   };

@@ -21,6 +21,13 @@ export const HIERARCHY_MODES = [
 export function computePositionMetrics(raw = {}) {
   const total = Number(raw.total_cnt ?? raw.total ?? 0);
   const compliant = Number(raw.compliant_cnt ?? raw.compliant ?? 0);
+  const hasSplit =
+    raw.accepted_cnt !== undefined ||
+    raw.accepted !== undefined ||
+    raw.accepted_obs_cnt !== undefined ||
+    raw.acceptedWithObs !== undefined;
+  const accepted = hasSplit ? Number(raw.accepted_cnt ?? raw.accepted ?? 0) : compliant;
+  const acceptedWithObs = hasSplit ? Number(raw.accepted_obs_cnt ?? raw.acceptedWithObs ?? 0) : 0;
   const nonCompliant = Number(raw.non_compliant_cnt ?? raw.nonCompliant ?? 0);
   const notApplicable = Number(raw.not_applicable_cnt ?? raw.notApplicable ?? 0);
   const pendingRo = Number(raw.pending_ro_cnt ?? raw.pendingRo ?? 0);
@@ -36,6 +43,8 @@ export function computePositionMetrics(raw = {}) {
     total,
     applicable,
     compliant,
+    accepted,
+    acceptedWithObs,
     nonCompliant,
     notApplicable,
     pendingRo,
@@ -52,6 +61,8 @@ function sumMetricsRows(rows) {
   const acc = {
     total_cnt: 0,
     compliant_cnt: 0,
+    accepted_cnt: 0,
+    accepted_obs_cnt: 0,
     non_compliant_cnt: 0,
     not_applicable_cnt: 0,
     pending_ro_cnt: 0,
@@ -65,6 +76,8 @@ function sumMetricsRows(rows) {
     const m = r.metrics || computePositionMetrics(r);
     acc.total_cnt += m.total;
     acc.compliant_cnt += m.compliant;
+    acc.accepted_cnt += m.accepted;
+    acc.accepted_obs_cnt += m.acceptedWithObs;
     acc.non_compliant_cnt += m.nonCompliant;
     acc.not_applicable_cnt += m.notApplicable;
     acc.pending_ro_cnt += m.pendingRo;
@@ -286,6 +299,8 @@ export async function getCompliancePositionNode({
       const aggCols = `
         SUM(s.total_cnt)::int AS total_cnt,
         SUM(s.compliant_cnt)::int AS compliant_cnt,
+        SUM(s.accepted_cnt)::int AS accepted_cnt,
+        SUM(s.accepted_obs_cnt)::int AS accepted_obs_cnt,
         SUM(s.non_compliant_cnt)::int AS non_compliant_cnt,
         SUM(s.not_applicable_cnt)::int AS not_applicable_cnt,
         SUM(s.pending_ro_cnt)::int AS pending_ro_cnt,
@@ -350,6 +365,8 @@ export async function getCompliancePositionNode({
         statusSelect = `
           COUNT(*)::int AS total_cnt,
           COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND COALESCE(hist_ver.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS compliant_cnt,
+          COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') = 'ACCEPTED' AND COALESCE(hist_ver.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS accepted_cnt,
+          COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') = 'ACCEPTED_WITH_OBSERVATION' AND COALESCE(hist_ver.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS accepted_obs_cnt,
           COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND hist_ver.response_type = 'NON_COMPLIANT')::int AS non_compliant_cnt,
           COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND hist_ver.response_type = 'NOT_APPLICABLE')::int AS not_applicable_cnt,
           COUNT(*) FILTER (WHERE (
@@ -382,6 +399,8 @@ export async function getCompliancePositionNode({
         statusSelect = `
           COUNT(*)::int AS total_cnt,
           COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND COALESCE(rv.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS compliant_cnt,
+          COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED' AND COALESCE(rv.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS accepted_cnt,
+          COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED_WITH_OBSERVATION' AND COALESCE(rv.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS accepted_obs_cnt,
           COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND rv.response_type = 'NON_COMPLIANT')::int AS non_compliant_cnt,
           COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND rv.response_type = 'NOT_APPLICABLE')::int AS not_applicable_cnt,
           COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('PENDING_RO_CHECK','REFERRED_TO_RO'))::int AS pending_ro_cnt,
@@ -486,7 +505,8 @@ export async function getCompliancePositionNode({
       const fastRes = await query(
         `SELECT b.id AS key, b.code, b.name AS label, COALESCE(NULLIF(b.name_hi, ''), b.name) AS label_hi,
                 b.category AS branch_category, r.code AS region_code, r.name AS region_name,
-                s.total_cnt, s.compliant_cnt, s.non_compliant_cnt, s.not_applicable_cnt,
+                s.total_cnt, s.compliant_cnt, s.accepted_cnt, s.accepted_obs_cnt,
+                s.non_compliant_cnt, s.not_applicable_cnt,
                 s.pending_ro_cnt, s.returned_cnt, s.not_captured_cnt, s.withdrawn_cnt,
                 s.due_refresh_cnt, s.overdue_cnt
          FROM compliance_position_branch_summary s
@@ -531,6 +551,8 @@ export async function getCompliancePositionNode({
       statusSelect = `
         COUNT(*)::int AS total_cnt,
         COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND COALESCE(hist_ver.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS compliant_cnt,
+        COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') = 'ACCEPTED' AND COALESCE(hist_ver.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS accepted_cnt,
+        COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') = 'ACCEPTED_WITH_OBSERVATION' AND COALESCE(hist_ver.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS accepted_obs_cnt,
         COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND hist_ver.response_type = 'NON_COMPLIANT')::int AS non_compliant_cnt,
         COUNT(*) FILTER (WHERE COALESCE(hist_dec.resulting_status, 'NOT_CAPTURED') IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND hist_ver.response_type = 'NOT_APPLICABLE')::int AS not_applicable_cnt,
         COUNT(*) FILTER (WHERE ((hist_ver.id IS NOT NULL AND (hist_dec.id IS NULL OR hist_ver.submitted_at > hist_dec.decided_at)) OR hist_dec.resulting_status = 'REFERRED_TO_RO'))::int AS pending_ro_cnt,
@@ -558,6 +580,8 @@ export async function getCompliancePositionNode({
       statusSelect = `
         COUNT(*)::int AS total_cnt,
         COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND COALESCE(rv.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS compliant_cnt,
+        COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED' AND COALESCE(rv.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS accepted_cnt,
+        COUNT(*) FILTER (WHERE cr.lifecycle_status = 'ACCEPTED_WITH_OBSERVATION' AND COALESCE(rv.response_type, 'COMPLIANT') = 'COMPLIANT')::int AS accepted_obs_cnt,
         COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND rv.response_type = 'NON_COMPLIANT')::int AS non_compliant_cnt,
         COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND rv.response_type = 'NOT_APPLICABLE')::int AS not_applicable_cnt,
         COUNT(*) FILTER (WHERE cr.lifecycle_status IN ('PENDING_RO_CHECK','REFERRED_TO_RO'))::int AS pending_ro_cnt,
@@ -625,6 +649,8 @@ export async function getCompliancePositionNode({
     const rowMetrics = computePositionMetrics({
       total: 1,
       compliant: ['ACCEPTED', 'ACCEPTED_WITH_OBSERVATION'].includes(ls) && (!rt || rt === 'COMPLIANT') ? 1 : 0,
+      accepted: ls === 'ACCEPTED' && (!rt || rt === 'COMPLIANT') ? 1 : 0,
+      acceptedWithObs: ls === 'ACCEPTED_WITH_OBSERVATION' && (!rt || rt === 'COMPLIANT') ? 1 : 0,
       nonCompliant: ['ACCEPTED', 'ACCEPTED_WITH_OBSERVATION'].includes(ls) && rt === 'NON_COMPLIANT' ? 1 : 0,
       notApplicable: ['ACCEPTED', 'ACCEPTED_WITH_OBSERVATION'].includes(ls) && rt === 'NOT_APPLICABLE' ? 1 : 0,
       pendingRo: ['PENDING_RO_CHECK', 'REFERRED_TO_RO'].includes(ls) ? 1 : 0,
@@ -736,6 +762,10 @@ export async function getCompliancePositionDrilldownRecords({
     const b = String(metricBucket);
     if (b === 'compliant') {
       conds.push(`(${statusExpr}) IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND COALESCE(${respExpr}, 'COMPLIANT') = 'COMPLIANT'`);
+    } else if (b === 'accepted') {
+      conds.push(`(${statusExpr}) = 'ACCEPTED' AND COALESCE(${respExpr}, 'COMPLIANT') = 'COMPLIANT'`);
+    } else if (b === 'acceptedWithObs') {
+      conds.push(`(${statusExpr}) = 'ACCEPTED_WITH_OBSERVATION' AND COALESCE(${respExpr}, 'COMPLIANT') = 'COMPLIANT'`);
     } else if (b === 'nonCompliant') {
       conds.push(`(${statusExpr}) IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION') AND ${respExpr} = 'NON_COMPLIANT'`);
     } else if (b === 'notApplicable') {
@@ -836,7 +866,8 @@ const POSITION_EXCEL_COLUMNS = [
   { header: 'Name / Title', key: 'label', width: 38 },
   { header: 'Total', key: 'total', type: 'int', width: 12 },
   { header: 'Applicable', key: 'applicable', type: 'int', width: 12 },
-  { header: 'Compliant', key: 'compliant', type: 'int', width: 12 },
+  { header: 'Accepted', key: 'accepted', type: 'int', width: 12 },
+  { header: 'Accepted w/ Obs', key: 'acceptedWithObs', type: 'int', width: 16 },
   { header: 'Non-Compliant', key: 'nonCompliant', type: 'int', width: 15 },
   { header: 'Not Applicable', key: 'notApplicable', type: 'int', width: 15 },
   { header: 'Pending RO Check', key: 'pendingRo', type: 'int', width: 17 },
@@ -852,7 +883,8 @@ function toExcelSummaryRows(nodeResult) {
     r.label || '',
     r.metrics.total,
     r.metrics.applicable,
-    r.metrics.compliant,
+    r.metrics.accepted,
+    r.metrics.acceptedWithObs,
     r.metrics.nonCompliant,
     r.metrics.notApplicable,
     r.metrics.pendingRo,
@@ -867,7 +899,8 @@ function toExcelSummaryRows(nodeResult) {
     `${nodeResult.rows.length} row(s)`,
     t.total,
     t.applicable,
-    t.compliant,
+    t.accepted,
+    t.acceptedWithObs,
     t.nonCompliant,
     t.notApplicable,
     t.pendingRo,
@@ -981,7 +1014,9 @@ export async function generateCompliancePositionWorkbook({
     const summaryRows = [
       ['Total Records', t.total],
       ['Applicable Records', t.applicable],
-      ['Compliant (Accepted)', t.compliant],
+      ['Accepted (Clean)', t.accepted],
+      ['Accepted with Observation', t.acceptedWithObs],
+      ['Compliant Total (Accepted + w/ Obs)', t.compliant],
       ['Non-Compliant (Accepted)', t.nonCompliant],
       ['Not Applicable', t.notApplicable],
       ['Pending RO Check / Referred', t.pendingRo],

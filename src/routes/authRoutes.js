@@ -277,6 +277,23 @@ async function issueSessionAndResponse(
     validTo: defaultSeat.valid_to,
   };
 
+  let auditorBranches = [];
+  if (roles.some((r) => r.role === 'AUDITOR') && userTenantId) {
+    const audRes = await client.query(
+      `SELECT aa.branch_id AS id, b.code, b.name
+       FROM auditor_assignments aa
+       JOIN branches b ON b.id = aa.branch_id
+       WHERE aa.auditor_user_id = $1
+         AND aa.tenant_id = $2
+         AND aa.is_active = true
+         AND aa.valid_from <= CURRENT_DATE
+         AND aa.valid_to >= CURRENT_DATE
+       ORDER BY b.code`,
+      [user.id, userTenantId]
+    );
+    auditorBranches = audRes.rows;
+  }
+
   return {
     status: 'AUTHENTICATED',
     token,
@@ -299,6 +316,7 @@ async function issueSessionAndResponse(
     activeSeat,
     activeSeatId: defaultSeat.seat_id,
     activeRole: defaultSeat.role,
+    auditorBranches,
     deviceId: device.id,
   };
 }
@@ -625,6 +643,7 @@ router.get(
       activeSeatId: req.auth.activeSeatId,
       activeRole: req.auth.activeRole,
       auditorBranchIds: req.auth.auditorBranchIds,
+      auditorBranches: req.auth.auditorBranches || [],
       offlineWipeAfter: req.auth.user.offlineWipeAfter,
       forceWipeOffline: Boolean(req.auth.user.offlineWipeAfter),
       devices: devicesRes.rows,

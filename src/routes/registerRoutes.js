@@ -274,6 +274,12 @@ router.get(
         conds.push('(cr.return_count_90d >= 3 OR cr.ro_sla_breached = true)');
       }
     }
+    if (req.query.search) {
+      filterParams.push(`%${String(req.query.search).trim()}%`);
+      conds.push(
+        `(r.code ILIKE $${filterParams.length} OR r.name ILIKE $${filterParams.length} OR b.code ILIKE $${filterParams.length} OR b.name ILIKE $${filterParams.length} OR COALESCE(b.city, '') ILIKE $${filterParams.length} OR COALESCE(b.attributes->>'ifsc', '') ILIKE $${filterParams.length} OR p.code ILIKE $${filterParams.length} OR COALESCE(pv.title, '') ILIKE $${filterParams.length} OR COALESCE(cr.record_code, '') ILIKE $${filterParams.length})`
+      );
+    }
 
     const regionsRes = await query(
       `SELECT r.id, r.code, r.name, r.name_hi,
@@ -288,6 +294,7 @@ router.get(
        JOIN branches b ON b.region_id = r.id
        LEFT JOIN compliance_records cr ON cr.branch_id = b.id
        LEFT JOIN parameters p ON p.id = cr.parameter_id
+       LEFT JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
        WHERE ${conds.join(' AND ')}
        GROUP BY r.id, r.code, r.name, r.name_hi
        ORDER BY r.code ASC`,
@@ -327,7 +334,7 @@ router.get(
       if (req.query.search) {
         brParams.push(`%${String(req.query.search).trim()}%`);
         brConds.push(
-          `(b.code ILIKE $${brParams.length} OR b.name ILIKE $${brParams.length} OR COALESCE(b.city, '') ILIKE $${brParams.length} OR COALESCE(b.attributes->>'ifsc', '') ILIKE $${brParams.length})`
+          `(b.code ILIKE $${brParams.length} OR b.name ILIKE $${brParams.length} OR COALESCE(b.city, '') ILIKE $${brParams.length} OR COALESCE(b.attributes->>'ifsc', '') ILIKE $${brParams.length} OR p.code ILIKE $${brParams.length} OR COALESCE(pv.title, '') ILIKE $${brParams.length} OR COALESCE(cr.record_code, '') ILIKE $${brParams.length})`
         );
       }
 
@@ -343,6 +350,8 @@ router.get(
          FROM branches b
          JOIN regions r ON r.id = b.region_id
          LEFT JOIN compliance_records cr ON cr.branch_id = b.id
+         LEFT JOIN parameters p ON p.id = cr.parameter_id
+         LEFT JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
          LEFT JOIN parameters p ON p.id = cr.parameter_id
          WHERE ${brConds.join(' AND ')}
          GROUP BY b.id, b.code, b.name, b.name_hi, b.region_id, r.code, r.name, b.city, b.attributes
