@@ -427,18 +427,22 @@ router.get(
     await assertBranchInScope(req.auth, record.branch_id);
 
     const versionsRes = await query(
-      `SELECT rv.*, u.full_name AS submitted_by_name, u.employee_code AS submitted_by_code
+      `SELECT rv.*, u.full_name AS submitted_by_name, u.employee_code AS submitted_by_code,
+              s.seat_code AS submitted_by_seat_code
        FROM record_versions rv
        JOIN users u ON u.id = rv.submitted_by
+       LEFT JOIN seats s ON s.id = rv.submitted_by_seat_id
        WHERE rv.record_id = $1
        ORDER BY rv.version_number DESC`,
       [record.id]
     );
 
     const decisionsRes = await query(
-      `SELECT rd.*, u.full_name AS actor_name, u.employee_code AS actor_code
+      `SELECT rd.*, u.full_name AS actor_name, u.employee_code AS actor_code,
+              s.seat_code AS actor_seat_code
        FROM record_decisions rd
        JOIN users u ON u.id = rd.actor_id
+       LEFT JOIN seats s ON s.id = rd.actor_seat_id
        WHERE rd.record_id = $1
        ORDER BY rd.decided_at DESC`,
       [record.id]

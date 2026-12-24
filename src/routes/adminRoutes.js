@@ -1584,9 +1584,11 @@ router.get(
     params.push(limit + 1);
 
     const { rows } = await query(
-      `SELECT al.*, u.employee_code AS actor_code, u.full_name AS actor_name, b.code AS branch_code
+      `SELECT al.*, u.employee_code AS actor_code, u.full_name AS actor_name,
+              s.seat_code AS actor_seat_code, b.code AS branch_code
        FROM audit_logs al
        LEFT JOIN users u ON u.id = al.actor_user_id
+       LEFT JOIN seats s ON s.id = al.actor_seat_id
        LEFT JOIN branches b ON b.id = al.branch_id
        WHERE ${conds.join(' AND ')}
        ORDER BY al.id DESC

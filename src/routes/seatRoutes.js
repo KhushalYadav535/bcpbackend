@@ -225,11 +225,29 @@ router.get(
   asyncHandler(async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const params = [req.auth.tenantId];
-    let filterSql = '';
+    const conds = ['u.tenant_id = $1', 'u.is_super_admin = false'];
+    if (req.auth.activeRole === 'RO_CHECKER') {
+      params.push(req.auth.regionId);
+      conds.push(`(
+        EXISTS (
+          SELECT 1 FROM seat_holdings sh_reg
+          JOIN seats s_reg ON s_reg.id = sh_reg.seat_id
+          LEFT JOIN branches b_reg ON b_reg.id = s_reg.scope_branch_id
+          WHERE sh_reg.person_id = u.id
+            AND sh_reg.is_active = true
+            AND COALESCE(s_reg.scope_region_id, b_reg.region_id) = $${params.length}
+        )
+        OR NOT EXISTS (
+          SELECT 1 FROM seat_holdings sh_any
+          WHERE sh_any.person_id = u.id AND sh_any.is_active = true
+        )
+      )`);
+    }
     if (q) {
       params.push(`%${q}%`);
-      filterSql = `AND (u.full_name ILIKE $2 OR u.employee_code ILIKE $2 OR u.email ILIKE $2 OR u.phone ILIKE $2)`;
+      conds.push(`(u.full_name ILIKE $${params.length} OR u.employee_code ILIKE $${params.length} OR u.email ILIKE $${params.length} OR u.phone ILIKE $${params.length})`);
     }
+    const whereSql = conds.join(' AND ');
     const { rows } = await query(
       `SELECT u.id, u.employee_code, u.full_name, u.full_name_hi, u.email, u.phone,
               u.is_active, u.allow_multi_seat, u.preferred_language, u.last_login_at, u.offline_wipe_after,
@@ -260,7 +278,7 @@ router.get(
        LEFT JOIN seats s ON s.id = sh.seat_id
        LEFT JOIN branches b ON b.id = s.scope_branch_id
        LEFT JOIN regions r ON r.id = COALESCE(s.scope_region_id, b.region_id)
-       WHERE u.tenant_id = $1 AND u.is_super_admin = false ${filterSql}
+       WHERE ${whereSql}
        GROUP BY u.id
        ORDER BY u.employee_code ASC`,
       params
@@ -582,10 +600,18 @@ router.post(
         }
       } else if (!body.keepExistingSeats || !person.allow_multi_seat) {
         const prevHoldings = await client.query(
-          'SELECT id, seat_id FROM seat_holdings WHERE person_id = $1 AND is_active = true FOR UPDATE',
+          `SELECT sh.id, sh.seat_id, s.tenant_id, s.scope_region_id, b.region_id AS branch_region_id
+           FROM seat_holdings sh
+           JOIN seats s ON s.id = sh.seat_id
+           LEFT JOIN branches b ON b.id = s.scope_branch_id
+           WHERE sh.person_id = $1 AND sh.is_active = true FOR UPDATE OF sh`,
           [person.id]
         );
         for (const h of prevHoldings.rows) {
+          assertCanManageSeat(req.auth, {
+            tenant_id: h.tenant_id,
+            scope_region_id: h.scope_region_id || h.branch_region_id || null,
+          });
           await client.query(
             `UPDATE seat_holdings
              SET is_active = false, valid_to = NOW(), closed_by = $2, closed_at = NOW()
@@ -672,6 +698,8 @@ router.post(
           closedPreviousSeatIds,
           displacedUserId: targetOcc?.person_id || null,
           sessionsRevokedCount: affectedList.length,
+          validFrom: newHoldingRes.rows[0].valid_from,
+          validTo: newHoldingRes.rows[0].valid_to,
           reason: body.reason,
         },
       });

@@ -699,6 +699,7 @@ router.post(
     const schema = z.object({
       targetUserId: z.string().uuid().optional(),
       newPhone: z.string().min(8).max(24),
+      reason: z.string().min(3).max(500).optional().default('Mobile number / SIM update'),
     });
     const body = schema.parse(req.body);
     const targetUserId = body.targetUserId || req.auth.user.id;
@@ -752,7 +753,12 @@ router.post(
           body.newPhone.trim(),
           hashOtp(otpCode),
           otpCode,
-          JSON.stringify({ targetUserId: targetUser.id, newPhone: body.newPhone.trim(), oldPhone: targetUser.phone || null }),
+          JSON.stringify({
+            targetUserId: targetUser.id,
+            newPhone: body.newPhone.trim(),
+            oldPhone: targetUser.phone || null,
+            reason: body.reason.trim(),
+          }),
           expiresAt,
         ]
       );
@@ -762,8 +768,8 @@ router.post(
         eventType: 'OTP',
         title: 'Mobile Number Change OTP',
         titleHi: 'मोबाइल नंबर बदलने का ओटीपी',
-        message: `Use OTP ${otpCode} to confirm updating your registered mobile number to ${body.newPhone.trim()}.`,
-        messageHi: `अपना पंजीकृत मोबाइल नंबर ${body.newPhone.trim()} में बदलने की पुष्टि के लिए OTP ${otpCode} दर्ज करें।`,
+        message: `Use OTP ${otpCode} to confirm updating your registered mobile number to ${body.newPhone.trim()} (Reason: ${body.reason.trim()}).`,
+        messageHi: `अपना पंजीकृत मोबाइल नंबर ${body.newPhone.trim()} में बदलने की पुष्टि के लिए OTP ${otpCode} दर्ज करें (कारण: ${body.reason.trim()})।`,
         severity: 'URGENT',
         entityType: 'otp_challenges',
         entityId: ch.rows[0].id,
@@ -837,9 +843,15 @@ router.post(
           targetUserId: targetUser.id,
           oldPhoneMasked: mask(meta.oldPhone),
           newPhoneMasked: mask(newPhone),
+          reason: meta.reason || 'Mobile number / SIM update',
         },
       });
-      return { updated: true, targetUserId: targetUser.id, phone: newPhone };
+      return {
+        updated: true,
+        targetUserId: targetUser.id,
+        phone: newPhone,
+        reason: meta.reason || 'Mobile number / SIM update',
+      };
     });
 
     res.json(out);
