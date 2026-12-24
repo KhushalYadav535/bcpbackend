@@ -21,6 +21,80 @@ import {
 import { computeScopeDashboardScores } from '../services/scoringService.js';
 
 const router = express.Router();
+
+// Super Admin platform-level tenant export runs before requireTenantContext
+router.get(
+  '/exports/tenants.xlsx',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    if (req.auth.activeRole !== 'SUPER_ADMIN' || !req.auth.isSuperAdmin) {
+      throw new AppError(403, 'Platform Super Admin access required', 'FORBIDDEN');
+    }
+    const tRes = await query(
+      `SELECT t.code, t.name, t.status, t.contact_email, t.created_at, u.*
+       FROM tenants t
+       CROSS JOIN LATERAL bcp.get_tenant_usage_counts(t.id) u
+       ORDER BY t.created_at ASC`
+    );
+    const columns = [
+      { header: 'Tenant Code', width: 16 },
+      { header: 'Bank / Tenant Name', width: 28 },
+      { header: 'Status', width: 14 },
+      { header: 'Contact Email', width: 26 },
+      { header: 'Regions', type: 'int', width: 12 },
+      { header: 'Branches', type: 'int', width: 12 },
+      { header: 'Users', type: 'int', width: 12 },
+      { header: 'Parameters', type: 'int', width: 12 },
+      { header: 'Records', type: 'int', width: 14 },
+      { header: 'Created At', type: 'date', width: 14 },
+    ];
+    const rows = tRes.rows.map((r) => [
+      r.code,
+      r.name,
+      r.status,
+      r.contact_email || '-',
+      Number(r.regions_count || 0),
+      Number(r.branches_count || 0),
+      Number(r.users_count || 0),
+      Number(r.parameters_count || 0),
+      Number(r.records_count || 0),
+      new Date(r.created_at),
+    ]);
+    const built = await generateStandardWorkbookBuffer([
+      {
+        sheetName: 'Platform Tenants',
+        bankName: 'Branch Compliance Platform (Multi-Tenant)',
+        reportTitle: 'Platform Tenants & Isolation Summary',
+        auth: req.auth,
+        filtersSummary: 'All Platform Tenants',
+        asOnDate: new Date(),
+        columns,
+        rows,
+      },
+    ]);
+    await withTransaction((client) =>
+      writeAuditLog(client, {
+        tenantId: null,
+        actorUserId: req.auth.user.id,
+        actorSeatId: req.auth.activeSeatId,
+        actorRole: req.auth.activeRole,
+        action: 'MODULE_EXCEL_EXPORTED',
+        entityType: 'exports',
+        entityId: 'tenants',
+        ipAddress: req.ip,
+        payload: { module: 'tenants', rowCount: rows.length, sha256: built.sha256 },
+      })
+    );
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="bcp-tenants-${new Date().toISOString().slice(0, 10)}.xlsx"`
+    );
+    res.setHeader('X-Export-Hash', built.sha256);
+    res.send(built.buffer);
+  })
+);
+
 router.use(requireAuth, requireTenantContext);
 
 function parsePositionParams(q = {}) {
@@ -36,8 +110,11 @@ function parsePositionParams(q = {}) {
       branchId: typeof q.branchId === 'string' && q.branchId ? q.branchId : null,
       category: typeof q.category === 'string' && q.category ? q.category : null,
       parameterId: typeof q.parameterId === 'string' && q.parameterId ? q.parameterId : null,
+      parameterIds: typeof q.parameterIds === 'string' && q.parameterIds ? q.parameterIds : null,
       isCritical: q.isCritical,
       branchCategory: typeof q.branchCategory === 'string' && q.branchCategory ? q.branchCategory : null,
+      status: typeof q.status === 'string' && q.status ? q.status : null,
+      onlyPending: q.onlyPending,
       search: typeof q.search === 'string' ? q.search : '',
       asOfDate: typeof q.asOfDate === 'string' && q.asOfDate ? q.asOfDate : null,
     },
@@ -549,6 +626,134 @@ router.get(
         r.holder_name || 'VACANT',
         r.holder_phone || '-',
         r.valid_from ? new Date(r.valid_from) : '',
+      ]);
+    } else if (mod === 'approvals') {
+      if (!['SYSTEM_ADMIN', 'HO_APPROVER', 'HO_SUPERVISOR', 'HO_VIEWER', 'SUPER_ADMIN'].includes(req.auth.activeRole)) {
+        throw new AppError(403, 'Role not permitted to export Approvals', 'FORBIDDEN');
+      }
+      const pRes = await query(
+        `SELECT 'PARAMETER' AS item_type, p.code AS item_code, pv.version_number, pv.title, p.category,
+                pv.status, u.full_name AS submitted_by_name, pv.created_at AS submitted_at
+         FROM parameter_versions pv
+         JOIN parameters p ON p.id = pv.parameter_id
+         LEFT JOIN users u ON u.id = pv.submitted_by
+         WHERE pv.tenant_id = $1::uuid AND pv.status IN ('PENDING_APPROVAL','ACTIVE','REJECTED')
+         ORDER BY CASE WHEN pv.status = 'PENDING_APPROVAL' THEN 0 ELSE 1 END, pv.created_at DESC NULLS LAST
+         LIMIT 2000`,
+        [req.auth.tenantId]
+      );
+      const sRes = await query(
+        `SELECT 'SETTINGS' AS item_type, 'SYSTEM_SETTINGS' AS item_code, sv.version_number,
+                COALESCE(NULLIF(sv.change_summary, ''), 'System Settings Update') AS title, 'Settings' AS category,
+                sv.status, u.full_name AS submitted_by_name, sv.created_at AS submitted_at
+         FROM system_settings_versions sv
+         LEFT JOIN users u ON u.id = sv.submitted_by
+         WHERE sv.tenant_id = $1::uuid
+         ORDER BY sv.version_number DESC
+         LIMIT 200`,
+        [req.auth.tenantId]
+      );
+      const merged = [...pRes.rows, ...sRes.rows];
+      title = 'Maker-Checker Approvals Register (Parameters & Settings)';
+      sheetName = 'Approvals';
+      columns = [
+        { header: 'Type', width: 14 },
+        { header: 'Code', width: 18 },
+        { header: 'Version', type: 'int', width: 10 },
+        { header: 'Title / Summary', width: 34 },
+        { header: 'Category', width: 20 },
+        { header: 'Status', width: 20 },
+        { header: 'Submitted By', width: 22 },
+        { header: 'Submitted At', type: 'datetime', width: 19 },
+      ];
+      rows = merged.map((r) => [
+        r.item_type,
+        r.item_code,
+        Number(r.version_number || 1),
+        r.title,
+        r.category,
+        r.status,
+        r.submitted_by_name || '-',
+        r.submitted_at ? new Date(r.submitted_at) : '',
+      ]);
+    } else if (mod === 'field-change-requests') {
+      const fParams = [];
+      const fScope = buildBranchScopeClause(req.auth, 'b', fParams);
+      const fRes = await query(
+        `SELECT fcr.id, cr.record_code, fcr.field_key, fcr.current_value, fcr.proposed_value,
+                fcr.reason, fcr.status, b.code AS branch_code, b.name AS branch_name, r.name AS region_name,
+                ur.full_name AS requested_by_name, uro.full_name AS ro_name, uho.full_name AS ho_name,
+                fcr.created_at, fcr.ho_decided_at
+         FROM field_change_requests fcr
+         JOIN compliance_records cr ON cr.id = fcr.record_id
+         JOIN branches b ON b.id = fcr.branch_id
+         JOIN regions r ON r.id = b.region_id
+         JOIN users ur ON ur.id = fcr.requested_by
+         LEFT JOIN users uro ON uro.id = fcr.ro_recommended_by
+         LEFT JOIN users uho ON uho.id = fcr.ho_decided_by
+         WHERE ${fScope.clause}
+         ORDER BY fcr.created_at DESC
+         LIMIT 5000`,
+        fParams
+      );
+      title = 'One-Time Field Change Requests Export';
+      sheetName = 'Field Change Requests';
+      columns = [
+        { header: 'Record Code', width: 22 },
+        { header: 'Region', width: 18 },
+        { header: 'Branch Code', width: 14 },
+        { header: 'Branch Name', width: 24 },
+        { header: 'Field Key', width: 18 },
+        { header: 'Old Value', width: 22 },
+        { header: 'Proposed Value', width: 22 },
+        { header: 'Reason', width: 28 },
+        { header: 'Status', width: 24 },
+        { header: 'Requested By', width: 20 },
+        { header: 'RO Recommender', width: 20 },
+        { header: 'HO Approver', width: 20 },
+        { header: 'Requested At', type: 'datetime', width: 19 },
+      ];
+      rows = fRes.rows.map((r) => [
+        r.record_code,
+        r.region_name,
+        r.branch_code,
+        r.branch_name,
+        r.field_key,
+        r.current_value !== null && r.current_value !== undefined ? String(r.current_value) : '-',
+        r.proposed_value !== null && r.proposed_value !== undefined ? String(r.proposed_value) : '-',
+        r.reason,
+        r.status,
+        r.requested_by_name,
+        r.ro_name || '-',
+        r.ho_name || '-',
+        new Date(r.created_at),
+      ]);
+    } else if (mod === 'notifications') {
+      const nRes = await query(
+        `SELECT event_type, severity, title, message, is_read, created_at
+         FROM notifications
+         WHERE tenant_id = $1::uuid AND user_id = $2::uuid
+         ORDER BY created_at DESC
+         LIMIT 5000`,
+        [req.auth.tenantId, req.auth.user.id]
+      );
+      title = 'User Alerts & Notifications Log';
+      sheetName = 'Notifications';
+      columns = [
+        { header: 'Timestamp', type: 'datetime', width: 19 },
+        { header: 'Severity', width: 14 },
+        { header: 'Event Type', width: 26 },
+        { header: 'Title', width: 32 },
+        { header: 'Message', width: 46 },
+        { header: 'Read', width: 10 },
+      ];
+      rows = nRes.rows.map((r) => [
+        new Date(r.created_at),
+        r.severity,
+        r.event_type,
+        r.title,
+        r.message,
+        r.is_read ? 'YES' : 'NO',
       ]);
     } else {
       throw new AppError(404, `Unknown export module: ${mod}`, 'NOT_FOUND');

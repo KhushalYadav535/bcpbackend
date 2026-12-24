@@ -201,7 +201,36 @@ test('PD-23..PD-33: Compliance Position All 4 Hierarchies (<3s on 52,800 rows) +
   assert.equal(brPos.body.rows.length, 1, 'Branch User sees strictly their 1 branch');
   assert.equal(brPos.body.totals.total, 40);
 
-  // 4. Multi-Sheet Excel Export (.xlsx) validates native Numbers, Frozen Headers & Section-5 Metadata
+  // 4. Test new multi-parameter, onlyPending, status filters + days_pending + all new Excel module exports (PD-26, PD-28, PD-30)
+  const twoParamIds = paramTree.body.rows.slice(0, 2).map((r) => r.key).join(',');
+  const multiParamRes = await request(app)
+    .get(`/api/reports/compliance-position?hierarchy=PARAMETER_RO_BRANCH&parameterIds=${encodeURIComponent(twoParamIds)}&onlyPending=true`)
+    .set(ho.headers);
+  assert.equal(multiParamRes.status, 200);
+  assert.equal(multiParamRes.body.rows.length, 2, 'multi-parameter filter returns exactly 2 parameters');
+
+  const drillDaysRes = await request(app)
+    .get(`/api/reports/compliance-position/records?parentParameterId=${firstParam.key}&onlyPending=true&limit=5`)
+    .set(ho.headers);
+  assert.equal(drillDaysRes.status, 200);
+  if (drillDaysRes.body.records.length > 0) {
+    assert.equal(typeof drillDaysRes.body.records[0].days_pending, 'number');
+  }
+
+  for (const modPath of [
+    '/api/reports/exports/approvals.xlsx',
+    '/api/reports/exports/field-change-requests.xlsx',
+    '/api/reports/exports/notifications.xlsx',
+  ]) {
+    const expRes = await request(app).get(modPath).set(ho.headers);
+    assert.equal(expRes.status, 200, `${modPath} failed`);
+  }
+
+  const sa = await loginDemo('super.admin@bcp-platform.in', 'SUPER_ADMIN');
+  const saExp = await request(app).get('/api/reports/exports/tenants.xlsx').set(sa.headers);
+  assert.equal(saExp.status, 200, 'Super Admin tenants.xlsx export failed');
+
+  // 5. Multi-Sheet Excel Export (.xlsx) validates native Numbers, Frozen Headers & Section-5 Metadata
   const xlsxRes = await request(app)
     .get('/api/reports/compliance-position/export.xlsx?mode=multi')
     .set(ho.headers)
@@ -483,6 +512,10 @@ test('PD-05, PD-15..22 & PD-35..42: Report Scope, Dev OTP Mobile Login, Seats/Tr
     .send({ decision: 'APPROVED', comment: 'Premises relocation approved' });
   assert.equal(hoApp.status, 200);
   assert.equal(hoApp.body.request.status, 'UNLOCKED');
+
+  // Confirm PD-41 immediately updates Branch Master upon HO approval (before branch even re-submits!)
+  const branchMasterOnApprove = (await migrationPool.query('SELECT address FROM branches WHERE id = $1', [brAId])).rows[0];
+  assert.equal(branchMasterOnApprove.address, 'New Tower Road 42');
 
   const subUnlocked = await request(app)
     .post(`/api/registers/${recAId}/submit`)

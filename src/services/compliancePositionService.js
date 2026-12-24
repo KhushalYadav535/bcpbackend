@@ -92,12 +92,33 @@ function parseHistoricalCutoff(asOfDate) {
 }
 
 async function resolvePositionFilters(auth, filters = {}, parents = {}) {
-  const { regionId, branchId, category, parameterId, isCritical, branchCategory, search, asOfDate } = filters;
+  const {
+    regionId,
+    branchId,
+    category,
+    parameterId,
+    parameterIds,
+    isCritical,
+    branchCategory,
+    status,
+    onlyPending,
+    search,
+    asOfDate,
+  } = filters;
   const { parentRegionId, parentBranchId, parentParameterId, parentCategory } = parents;
+
+  const rawParamList = [];
+  if (Array.isArray(parameterIds)) rawParamList.push(...parameterIds);
+  else if (typeof parameterIds === 'string' && parameterIds.trim()) {
+    rawParamList.push(...parameterIds.split(',').map((s) => s.trim()));
+  }
+  if (parameterId) rawParamList.push(String(parameterId).trim());
+  const effectiveParamIds = Array.from(new Set(rawParamList.filter(Boolean)));
 
   const effectiveRegionId = regionId || parentRegionId || null;
   const effectiveBranchId = branchId || parentBranchId || null;
-  const effectiveParamId = parameterId || parentParameterId || null;
+  const effectiveParamId = parentParameterId || (effectiveParamIds.length === 1 ? effectiveParamIds[0] : null);
+  const allParamIds = parentParameterId ? [parentParameterId] : effectiveParamIds;
   const effectiveCategory = category || parentCategory || null;
 
   if (effectiveRegionId) await assertRegionInScope(auth, effectiveRegionId);
@@ -111,9 +132,12 @@ async function resolvePositionFilters(auth, filters = {}, parents = {}) {
         ? auth.allowedBranchIds[0]
         : effectiveBranchId,
     effectiveParamId,
+    effectiveParamIds: allParamIds,
     effectiveCategory,
     isCritical: isCritical === 'true' || isCritical === true ? true : isCritical === 'false' || isCritical === false ? false : null,
     branchCategory: branchCategory || null,
+    status: typeof status === 'string' && status.trim() ? status.trim() : null,
+    onlyPending: onlyPending === 'true' || onlyPending === true,
     search: typeof search === 'string' ? search.trim() : '',
     historicalCutoffIso: parseHistoricalCutoff(asOfDate),
   };
@@ -127,9 +151,9 @@ function buildSummaryFilterSql(auth, resolved, params) {
     params.push(resolved.effectiveRegionId);
     conds.push(`s.region_id = $${params.length}::uuid`);
   }
-  if (resolved.effectiveParamId) {
-    params.push(resolved.effectiveParamId);
-    conds.push(`s.parameter_id = $${params.length}::uuid`);
+  if (resolved.effectiveParamIds?.length > 0) {
+    params.push(resolved.effectiveParamIds);
+    conds.push(`s.parameter_id = ANY($${params.length}::uuid[])`);
   }
   if (resolved.effectiveCategory) {
     params.push(resolved.effectiveCategory);
@@ -154,9 +178,9 @@ function buildLiveRecordFilterSql(auth, resolved, params, crAlias = 'cr', bAlias
     params.push(resolved.effectiveBranchId);
     conds.push(`${bAlias}.id = $${params.length}::uuid`);
   }
-  if (resolved.effectiveParamId) {
-    params.push(resolved.effectiveParamId);
-    conds.push(`${crAlias}.parameter_id = $${params.length}::uuid`);
+  if (resolved.effectiveParamIds?.length > 0) {
+    params.push(resolved.effectiveParamIds);
+    conds.push(`${crAlias}.parameter_id = ANY($${params.length}::uuid[])`);
   }
   if (resolved.effectiveCategory) {
     params.push(resolved.effectiveCategory);
@@ -169,6 +193,17 @@ function buildLiveRecordFilterSql(auth, resolved, params, crAlias = 'cr', bAlias
   if (resolved.branchCategory) {
     params.push(resolved.branchCategory);
     conds.push(`${bAlias}.category = $${params.length}`);
+  }
+  if (!resolved.historicalCutoffIso) {
+    if (resolved.status) {
+      params.push(resolved.status);
+      conds.push(`${crAlias}.lifecycle_status = $${params.length}`);
+    }
+    if (resolved.onlyPending) {
+      conds.push(
+        `${crAlias}.lifecycle_status IN ('NOT_CAPTURED','RETURNED_TO_BRANCH','PENDING_RO_CHECK','REFERRED_TO_RO')`
+      );
+    }
   }
   if (resolved.search) {
     params.push(`%${resolved.search}%`);
@@ -229,6 +264,8 @@ export async function getCompliancePositionNode({
     !resolved.historicalCutoffIso &&
     !resolved.effectiveBranchId &&
     !resolved.branchCategory &&
+    !resolved.status &&
+    !resolved.onlyPending &&
     !resolved.search &&
     auth.activeRole !== 'BRANCH_USER' &&
     auth.activeRole !== 'AUDITOR';
@@ -418,9 +455,11 @@ export async function getCompliancePositionNode({
   if (dimension === 'BRANCH') {
     const canUseBranchPreAgg =
       !resolved.historicalCutoffIso &&
-      !resolved.effectiveParamId &&
+      !(resolved.effectiveParamIds?.length > 0) &&
       !resolved.effectiveCategory &&
       resolved.isCritical === null &&
+      !resolved.status &&
+      !resolved.onlyPending &&
       auth.activeRole !== 'AUDITOR';
 
     if (canUseBranchPreAgg) {
@@ -617,6 +656,8 @@ export async function getCompliancePositionNode({
       responseType: rt,
       latestVersionNumber: rec.latest_version_number,
       lastSubmittedAt: rec.last_submitted_at,
+      refreshDueDate: rec.refresh_due_date,
+      daysPending: Number(rec.days_pending || 0),
       evidence: rec.evidence || [],
       canExpand: false,
       metrics: rowMetrics,
@@ -682,6 +723,13 @@ export async function getCompliancePositionDrilldownRecords({
     END`;
     respExpr = 'hist_ver.response_type';
     verExpr = 'hist_ver.id';
+    if (resolved.status) {
+      params.push(resolved.status);
+      conds.push(`(${statusExpr}) = $${params.length}`);
+    }
+    if (resolved.onlyPending) {
+      conds.push(`(${statusExpr}) IN ('NOT_CAPTURED','RETURNED_TO_BRANCH','PENDING_RO_CHECK','REFERRED_TO_RO')`);
+    }
   }
 
   if (metricBucket) {
@@ -700,6 +748,10 @@ export async function getCompliancePositionDrilldownRecords({
       conds.push(`(${statusExpr}) = 'RETURNED_TO_BRANCH'`);
     } else if (b === 'notCaptured') {
       conds.push(`(${statusExpr}) = 'NOT_CAPTURED'`);
+    } else if (b === 'dueRefresh') {
+      conds.push(`cr.due_for_refresh = true`);
+    } else if (b === 'overdue') {
+      conds.push(`cr.due_for_refresh = true AND cr.refresh_due_date < CURRENT_DATE`);
     }
   }
 
@@ -729,6 +781,10 @@ export async function getCompliancePositionDrilldownRecords({
             (${statusExpr}) AS effective_status,
             ${respExpr} AS effective_response_type,
             ${verExpr} AS effective_version_id,
+            CASE
+              WHEN (${statusExpr}) IN ('ACCEPTED','ACCEPTED_WITH_OBSERVATION','WITHDRAWN') THEN 0
+              ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - COALESCE(cr.last_submitted_at, cr.created_at))) / 86400))::int
+            END AS days_pending,
             (SELECT COALESCE(json_agg(jsonb_build_object(
               'id', ef.id,
               'file_name', ef.file_name,
@@ -786,6 +842,7 @@ const POSITION_EXCEL_COLUMNS = [
   { header: 'Pending RO Check', key: 'pendingRo', type: 'int', width: 17 },
   { header: 'Returned', key: 'returned', type: 'int', width: 12 },
   { header: 'Not Captured', key: 'notCaptured', type: 'int', width: 14 },
+  { header: 'Due / Overdue Refresh', key: 'dueRefresh', type: 'int', width: 18 },
   { header: '% Compliant', key: 'pctCompliant', type: 'percent', width: 14 },
 ];
 
@@ -801,6 +858,7 @@ function toExcelSummaryRows(nodeResult) {
     r.metrics.pendingRo,
     r.metrics.returned,
     r.metrics.notCaptured,
+    r.metrics.dueRefresh,
     r.metrics.pctCompliant,
   ]);
   const t = nodeResult.totals;
@@ -815,6 +873,7 @@ function toExcelSummaryRows(nodeResult) {
     t.pendingRo,
     t.returned,
     t.notCaptured,
+    t.dueRefresh,
     t.pctCompliant,
   ];
   return { rows, totalsRow };
@@ -826,6 +885,9 @@ function formatFiltersLabel(filters = {}) {
   if (filters.branchId) parts.push(`Branch=${filters.branchId.slice(0, 8)}`);
   if (filters.category) parts.push(`Category=${filters.category}`);
   if (filters.parameterId) parts.push(`Parameter=${filters.parameterId.slice(0, 8)}`);
+  if (filters.parameterIds) parts.push(`Parameters=${String(filters.parameterIds).split(',').length}`);
+  if (filters.status) parts.push(`Status=${filters.status}`);
+  if (filters.onlyPending === 'true' || filters.onlyPending === true) parts.push('OnlyPending=YES');
   if (filters.isCritical !== undefined && filters.isCritical !== '') parts.push(`Critical=${filters.isCritical}`);
   if (filters.branchCategory) parts.push(`BranchTier=${filters.branchCategory}`);
   if (filters.asOfDate) parts.push(`AsOn=${filters.asOfDate}`);
@@ -872,6 +934,7 @@ export async function generateCompliancePositionWorkbook({
       { header: 'Critical', key: 'critical', width: 10 },
       { header: 'Status', key: 'status', width: 22 },
       { header: 'Response Type', key: 'responseType', width: 16 },
+      { header: 'Days Pending', key: 'daysPending', type: 'int', width: 13 },
       { header: 'Submitted At', key: 'submittedAt', type: 'datetime', width: 19 },
     ];
     const recRows = all.records.map((r) => [
@@ -885,6 +948,7 @@ export async function generateCompliancePositionWorkbook({
       r.is_critical ? 'YES' : 'NO',
       r.effective_status,
       r.effective_response_type || '-',
+      Number(r.days_pending || 0),
       r.last_submitted_at ? new Date(r.last_submitted_at) : '',
     ]);
     const built = await generateStandardWorkbookBuffer([

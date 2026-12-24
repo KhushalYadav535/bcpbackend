@@ -111,8 +111,8 @@ router.get(
           fileBuf = Buffer.isBuffer(blobRes.rows[0].file_bytes)
             ? blobRes.rows[0].file_bytes
             : Buffer.from(blobRes.rows[0].file_bytes);
-          await fs.mkdir(path.dirname(absPath), { recursive: true }).catch(() => {});
-          await fs.writeFile(absPath, fileBuf).catch(() => {});
+          await fs.mkdir(path.dirname(absPath), { recursive: true }).catch(() => { });
+          await fs.writeFile(absPath, fileBuf).catch(() => { });
         }
       }
       if (!fileBuf && evRow.mime_type?.startsWith('image/')) {
@@ -242,11 +242,11 @@ router.post(
 
     const signedUrl = out.evidence?.id
       ? buildSignedEvidenceUrl({
-          evidenceId: out.evidence.id,
-          tenantId: req.auth.tenantId,
-          userId: req.auth.user.id,
-          seatId: req.auth.activeSeatId,
-        })
+        evidenceId: out.evidence.id,
+        tenantId: req.auth.tenantId,
+        userId: req.auth.user.id,
+        seatId: req.auth.activeSeatId,
+      })
       : null;
 
     res.status(201).json({
@@ -409,7 +409,7 @@ router.post(
       return stored;
     });
 
-    await fs.rm(uploadDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(uploadDir, { recursive: true, force: true }).catch(() => { });
 
     if (out.rejected) {
       return res.status(422).json({
@@ -425,11 +425,11 @@ router.post(
 
     const signedUrl = out.evidence?.id
       ? buildSignedEvidenceUrl({
-          evidenceId: out.evidence.id,
-          tenantId: req.auth.tenantId,
-          userId: req.auth.user.id,
-          seatId: req.auth.activeSeatId,
-        })
+        evidenceId: out.evidence.id,
+        tenantId: req.auth.tenantId,
+        userId: req.auth.user.id,
+        seatId: req.auth.activeSeatId,
+      })
       : null;
 
     res.status(201).json({
@@ -535,11 +535,11 @@ router.get(
     const signedUrl =
       ev.evidence_status === 'VERIFIED'
         ? buildSignedEvidenceUrl({
-            evidenceId: ev.id,
-            tenantId: req.auth.tenantId,
-            userId: req.auth.user.id,
-            seatId: req.auth.activeSeatId,
-          })
+          evidenceId: ev.id,
+          tenantId: req.auth.tenantId,
+          userId: req.auth.user.id,
+          seatId: req.auth.activeSeatId,
+        })
         : null;
     res.json({ evidence: { ...ev, signedUrl } });
   })

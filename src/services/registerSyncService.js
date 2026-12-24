@@ -157,3 +157,92 @@ export async function syncRegisterForBranch(
   }
   return { createdCount };
 }
+
+/**
+ * Shared Branch Master updater when a ONE_TIME field backed by `branch.*` prefillSource changes
+ * (invoked both on HO Field Change Request approval PD-41 and RO verification acceptance).
+ */
+export async function syncBranchMasterFromOneTimeResponses(
+  client,
+  {
+    branchId,
+    fieldsSchema = [],
+    responses = {},
+    actorUserId,
+    actorSeatId = null,
+    actorRole,
+    ipAddress = null,
+    triggerRecordId = null,
+  }
+) {
+  const brRes = await client.query(
+    `SELECT b.*, r.code AS region_code FROM branches b JOIN regions r ON r.id = b.region_id WHERE b.id = $1`,
+    [branchId]
+  );
+  const br = brRes.rows[0];
+  if (!br) return null;
+
+  const branchUpdates = {};
+  const attrUpdates = {};
+
+  for (const f of fieldsSchema || []) {
+    if ((f.captureMode || 'RECURRING') !== 'ONE_TIME' || !f.prefillSource) continue;
+    if (responses[f.key] === undefined || responses[f.key] === null) continue;
+    const newVal = String(responses[f.key]).trim();
+    if (!newVal) continue;
+    if (f.prefillSource === 'branch.name' && newVal !== br.name) branchUpdates.name = newVal;
+    else if (f.prefillSource === 'branch.code' && newVal !== br.code) branchUpdates.code = newVal;
+    else if (f.prefillSource === 'branch.address' && newVal !== (br.address || '')) branchUpdates.address = newVal;
+    else if (f.prefillSource.startsWith('branch.attributes.')) {
+      const ak = f.prefillSource.slice('branch.attributes.'.length);
+      if ((br.attributes || {})[ak] !== responses[f.key]) attrUpdates[ak] = responses[f.key];
+    }
+  }
+
+  if (Object.keys(branchUpdates).length === 0 && Object.keys(attrUpdates).length === 0) {
+    return null;
+  }
+
+  const nextAttrs = { ...(br.attributes || {}), ...attrUpdates };
+  const updB = await client.query(
+    `UPDATE branches
+     SET name = COALESCE($2, name),
+         code = COALESCE($3, code),
+         address = COALESCE($4, address),
+         attributes = $5,
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING *`,
+    [
+      branchId,
+      branchUpdates.name || null,
+      branchUpdates.code || null,
+      branchUpdates.address !== undefined ? branchUpdates.address : null,
+      JSON.stringify(nextAttrs),
+    ]
+  );
+
+  if (!updB.rows[0]) return null;
+
+  const syncRes = await syncRegisterForBranch(client, {
+    branch: { ...updB.rows[0], region_code: br.region_code },
+    actorUserId,
+    actorRole,
+  });
+
+  await writeAuditLog(client, {
+    tenantId: br.tenant_id,
+    actorUserId,
+    actorSeatId,
+    actorRole,
+    action: 'BRANCH_MASTER_SYNCED_FROM_ONE_TIME',
+    entityType: 'branches',
+    entityId: branchId,
+    branchId,
+    regionId: br.region_id,
+    ipAddress,
+    payload: { branchUpdates, attrUpdates, triggerRecordId, syncRes },
+  });
+
+  return { branch: updB.rows[0], branchUpdates, attrUpdates, syncRes };
+}

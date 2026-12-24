@@ -469,15 +469,29 @@ router.get(
     );
 
     const fcrRes = await query(
-      `SELECT fcr.*, ur.full_name AS requested_by_name, uro.full_name AS ro_recommended_by_name, uho.full_name AS ho_decided_by_name
+      `SELECT fcr.*, ur.full_name AS requested_by_name, uro.full_name AS ro_recommended_by_name, uho.full_name AS ho_decided_by_name,
+              ef.file_name AS supporting_file_name, ef.evidence_status AS supporting_evidence_status
        FROM field_change_requests fcr
        JOIN users ur ON ur.id = fcr.requested_by
        LEFT JOIN users uro ON uro.id = fcr.ro_recommended_by
        LEFT JOIN users uho ON uho.id = fcr.ho_decided_by
+       LEFT JOIN evidence_files ef ON ef.id = fcr.supporting_evidence_id
        WHERE fcr.record_id = $1
        ORDER BY fcr.created_at DESC`,
       [record.id]
     );
+    const enrichedChangeRequests = fcrRes.rows.map((r) => ({
+      ...r,
+      supporting_evidence_signed_url:
+        r.supporting_evidence_id && r.supporting_evidence_status === 'VERIFIED'
+          ? buildSignedEvidenceUrl({
+              evidenceId: r.supporting_evidence_id,
+              tenantId: req.auth.tenantId,
+              userId: req.auth.user.id,
+              seatId: req.auth.activeSeatId,
+            })
+          : null,
+    }));
     const unlockedFieldKeys = fcrRes.rows
       .filter((r) => r.status === 'UNLOCKED' && (!r.unlocked_until || new Date(r.unlocked_until) > new Date()))
       .map((r) => r.field_key);
@@ -490,11 +504,11 @@ router.get(
       signedUrl:
         ev.evidence_status === 'VERIFIED'
           ? buildSignedEvidenceUrl({
-              evidenceId: ev.id,
-              tenantId: req.auth.tenantId,
-              userId: req.auth.user.id,
-              seatId: req.auth.activeSeatId,
-            })
+            evidenceId: ev.id,
+            tenantId: req.auth.tenantId,
+            userId: req.auth.user.id,
+            seatId: req.auth.activeSeatId,
+          })
           : null,
     }));
 
@@ -509,7 +523,7 @@ router.get(
       prefilledValues,
       lockedFields: record.locked_one_time_fields || {},
       unlockedFieldKeys,
-      changeRequests: fcrRes.rows,
+      changeRequests: enrichedChangeRequests,
       geofenceRadiusMeters: settings.geofenceRadiusMeters,
     });
   })
@@ -594,24 +608,24 @@ router.put(
 
       const validationErrors = body.responseType
         ? validateRecordSubmission({
-            responseType: body.responseType,
-            naReason: body.naReason,
-            actionPlan: body.actionPlan,
-            targetDate: body.targetDate,
-            fieldResponses: body.fieldResponses || {},
-            fieldsSchema: rec.fields_schema || [],
-          })
+          responseType: body.responseType,
+          naReason: body.naReason,
+          actionPlan: body.actionPlan,
+          targetDate: body.targetDate,
+          fieldResponses: body.fieldResponses || {},
+          fieldsSchema: rec.fields_schema || [],
+        })
         : [];
 
       const hasConflict = expectedLock !== undefined && expectedLock !== rec.version_lock;
       const status = hasConflict ? 'NEEDS_REVIEW' : 'DRAFT';
       const conflictDetails = hasConflict
         ? {
-            expectedVersionLock: expectedLock,
-            serverVersionLock: rec.version_lock,
-            serverLifecycleStatus: rec.lifecycle_status,
-            detectedAt: new Date().toISOString(),
-          }
+          expectedVersionLock: expectedLock,
+          serverVersionLock: rec.version_lock,
+          serverLifecycleStatus: rec.lifecycle_status,
+          detectedAt: new Date().toISOString(),
+        }
         : null;
 
       const upsert = await client.query(

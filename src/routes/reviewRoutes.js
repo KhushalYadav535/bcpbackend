@@ -5,7 +5,7 @@ import { asyncHandler, AppError } from '../utils/errors.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { notifyRoleUsers } from '../services/notificationService.js';
 import { getActiveSettings } from '../services/settingsService.js';
-import { syncRegisterForBranch } from '../services/registerSyncService.js';
+import { syncBranchMasterFromOneTimeResponses } from '../services/registerSyncService.js';
 import { enforceIdempotency } from '../middleware/idempotency.js';
 import { buildSignedEvidenceUrl } from '../utils/evidenceSigning.js';
 import {
@@ -90,11 +90,11 @@ router.get(
         signedUrl:
           ev?.id && ev?.evidence_status === 'VERIFIED'
             ? buildSignedEvidenceUrl({
-                evidenceId: ev.id,
-                tenantId: req.auth.tenantId,
-                userId: req.auth.user.id,
-                seatId: req.auth.activeSeatId,
-              })
+              evidenceId: ev.id,
+              tenantId: req.auth.tenantId,
+              userId: req.auth.user.id,
+              seatId: req.auth.activeSeatId,
+            })
             : null,
       }));
     const items = rawItems.map((it) => ({
@@ -176,65 +176,16 @@ async function applyRoDecision(client, { req, recordId, decisionType, reasonCode
     const verRow = (
       await client.query('SELECT * FROM record_versions WHERE id = $1', [rec.latest_version_id])
     ).rows[0];
-    const schemaFields = Array.isArray(rec.fields_schema) ? rec.fields_schema : [];
-    const responses = verRow?.field_responses || {};
-    const branchUpdates = {};
-    const attrUpdates = {};
-
-    for (const f of schemaFields) {
-      if ((f.captureMode || 'RECURRING') !== 'ONE_TIME' || !f.prefillSource) continue;
-      if (responses[f.key] === undefined || responses[f.key] === null) continue;
-      const newVal = String(responses[f.key]).trim();
-      if (!newVal) continue;
-      if (f.prefillSource === 'branch.name' && newVal !== rec.branch_name) branchUpdates.name = newVal;
-      else if (f.prefillSource === 'branch.code' && newVal !== rec.branch_code) branchUpdates.code = newVal;
-      else if (f.prefillSource === 'branch.address' && newVal !== (rec.branch_address || '')) branchUpdates.address = newVal;
-      else if (f.prefillSource.startsWith('branch.attributes.')) {
-        const ak = f.prefillSource.slice('branch.attributes.'.length);
-        if ((rec.branch_attributes || {})[ak] !== responses[f.key]) attrUpdates[ak] = responses[f.key];
-      }
-    }
-
-    if (Object.keys(branchUpdates).length > 0 || Object.keys(attrUpdates).length > 0) {
-      const nextAttrs = { ...(rec.branch_attributes || {}), ...attrUpdates };
-      const updB = await client.query(
-        `UPDATE branches
-         SET name = COALESCE($2, name),
-             code = COALESCE($3, code),
-             address = COALESCE($4, address),
-             attributes = $5,
-             updated_at = NOW()
-         WHERE id = $1
-         RETURNING *`,
-        [
-          rec.branch_id,
-          branchUpdates.name || null,
-          branchUpdates.code || null,
-          branchUpdates.address !== undefined ? branchUpdates.address : null,
-          JSON.stringify(nextAttrs),
-        ]
-      );
-      if (updB.rows[0]) {
-        await syncRegisterForBranch(client, {
-          branch: { ...updB.rows[0], region_code: rec.region_code },
-          actorUserId: req.auth.user.id,
-          actorRole: req.auth.activeRole,
-        });
-        await writeAuditLog(client, {
-          tenantId: rec.tenant_id,
-          actorUserId: req.auth.user.id,
-          actorSeatId: req.auth.activeSeatId,
-          actorRole: req.auth.activeRole,
-          action: 'BRANCH_MASTER_SYNCED_FROM_ONE_TIME',
-          entityType: 'branches',
-          entityId: rec.branch_id,
-          branchId: rec.branch_id,
-          regionId: rec.region_id,
-          ipAddress: req.ip,
-          payload: { branchUpdates, attrUpdates, triggerRecordId: rec.id },
-        });
-      }
-    }
+    await syncBranchMasterFromOneTimeResponses(client, {
+      branchId: rec.branch_id,
+      fieldsSchema: Array.isArray(rec.fields_schema) ? rec.fields_schema : [],
+      responses: verRow?.field_responses || {},
+      actorUserId: req.auth.user.id,
+      actorSeatId: req.auth.activeSeatId,
+      actorRole: req.auth.activeRole,
+      ipAddress: req.ip,
+      triggerRecordId: rec.id,
+    });
   }
 
   await notifyRoleUsers(client, {

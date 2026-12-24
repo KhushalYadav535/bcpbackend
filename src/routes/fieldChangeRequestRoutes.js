@@ -4,6 +4,8 @@ import { query, withTransaction } from '../db/pool.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { notifyRoleUsers } from '../services/notificationService.js';
+import { syncBranchMasterFromOneTimeResponses } from '../services/registerSyncService.js';
+import { buildSignedEvidenceUrl } from '../utils/evidenceSigning.js';
 import {
   assertBranchInScope,
   assertRecordInScope,
@@ -43,7 +45,8 @@ router.get(
               b.code AS branch_code, b.name AS branch_name, r.name AS region_name,
               ur.full_name AS requested_by_name, sr.seat_code AS requested_by_seat_code,
               uro.full_name AS ro_recommended_by_name, sro.seat_code AS ro_recommended_by_seat_code,
-              uho.full_name AS ho_decided_by_name, sho.seat_code AS ho_decided_by_seat_code
+              uho.full_name AS ho_decided_by_name, sho.seat_code AS ho_decided_by_seat_code,
+              ef.file_name AS supporting_file_name, ef.evidence_status AS supporting_evidence_status
        FROM field_change_requests fcr
        JOIN compliance_records cr ON cr.id = fcr.record_id
        JOIN branches b ON b.id = fcr.branch_id
@@ -56,6 +59,7 @@ router.get(
        LEFT JOIN seats sro ON sro.id = fcr.ro_recommended_by_seat_id
        LEFT JOIN users uho ON uho.id = fcr.ho_decided_by
        LEFT JOIN seats sho ON sho.id = fcr.ho_decided_by_seat_id
+       LEFT JOIN evidence_files ef ON ef.id = fcr.supporting_evidence_id
        WHERE ${conds.join(' AND ')}
        ORDER BY
          CASE fcr.status
@@ -69,7 +73,20 @@ router.get(
       params
     );
 
-    res.json({ requests: rows });
+    const enriched = rows.map((row) => ({
+      ...row,
+      supporting_evidence_signed_url:
+        row.supporting_evidence_id && row.supporting_evidence_status === 'VERIFIED'
+          ? buildSignedEvidenceUrl({
+              evidenceId: row.supporting_evidence_id,
+              tenantId: req.auth.tenantId,
+              userId: req.auth.user.id,
+              seatId: req.auth.activeSeatId,
+            })
+          : null,
+    }));
+
+    res.json({ requests: enriched });
   })
 );
 
@@ -231,11 +248,12 @@ router.post(
 
     const out = await withTransaction(async (client) => {
       const fcrRes = await client.query(
-        `SELECT fcr.*, cr.record_code, b.region_id, b.code AS branch_code
+        `SELECT fcr.*, cr.record_code, b.region_id, b.code AS branch_code, pv.fields_schema
          FROM field_change_requests fcr
          JOIN compliance_records cr ON cr.id = fcr.record_id
+         JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
          JOIN branches b ON b.id = fcr.branch_id
-         WHERE fcr.id = $1 FOR UPDATE`,
+         WHERE fcr.id = $1 FOR UPDATE OF fcr`,
         [req.params.requestId]
       );
       const fcr = fcrRes.rows[0];
@@ -262,6 +280,20 @@ router.post(
          RETURNING *`,
         [fcr.id, req.auth.user.id, req.auth.activeSeatId || null, body.action, body.comment.trim()]
       );
+
+      // PD-41: If HO approved a change to a branch-master-backed ONE_TIME field, update Branch Master & re-sync applicability immediately
+      if (body.decision === 'APPROVED') {
+        await syncBranchMasterFromOneTimeResponses(client, {
+          branchId: fcr.branch_id,
+          fieldsSchema: Array.isArray(fcr.fields_schema) ? fcr.fields_schema : [],
+          responses: { [fcr.field_key]: fcr.proposed_value },
+          actorUserId: req.auth.user.id,
+          actorSeatId: req.auth.activeSeatId,
+          actorRole: req.auth.activeRole,
+          ipAddress: req.ip,
+          triggerRecordId: fcr.record_id,
+        });
+      }
 
       await notifyRoleUsers(client, {
         tenantId: fcr.tenant_id,
@@ -310,11 +342,12 @@ router.post(
 
     const out = await withTransaction(async (client) => {
       const fcrRes = await client.query(
-        `SELECT fcr.*, cr.record_code, b.region_id, b.code AS branch_code
+        `SELECT fcr.*, cr.record_code, b.region_id, b.code AS branch_code, pv.fields_schema
          FROM field_change_requests fcr
          JOIN compliance_records cr ON cr.id = fcr.record_id
+         JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
          JOIN branches b ON b.id = fcr.branch_id
-         WHERE fcr.id = $1 FOR UPDATE`,
+         WHERE fcr.id = $1 FOR UPDATE OF fcr`,
         [req.params.requestId]
       );
       const fcr = fcrRes.rows[0];
@@ -359,6 +392,20 @@ router.post(
           unlockedUntil,
         ]
       );
+
+      // PD-41: If HO approved a change to a branch-master-backed ONE_TIME field, update Branch Master & re-sync applicability immediately
+      if (body.decision === 'APPROVED') {
+        await syncBranchMasterFromOneTimeResponses(client, {
+          branchId: fcr.branch_id,
+          fieldsSchema: Array.isArray(fcr.fields_schema) ? fcr.fields_schema : [],
+          responses: { [fcr.field_key]: fcr.proposed_value },
+          actorUserId: req.auth.user.id,
+          actorSeatId: req.auth.activeSeatId,
+          actorRole: req.auth.activeRole,
+          ipAddress: req.ip,
+          triggerRecordId: fcr.record_id,
+        });
+      }
 
       await notifyRoleUsers(client, {
         tenantId: fcr.tenant_id,
