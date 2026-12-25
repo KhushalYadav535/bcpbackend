@@ -1597,7 +1597,28 @@ router.get(
     );
 
     const hasMore = rows.length > limit;
-    const items = hasMore ? rows.slice(0, limit) : rows;
+    const rawItems = hasMore ? rows.slice(0, limit) : rows;
+    const seatsRes = await query(
+      'SELECT id, seat_code FROM seats WHERE tenant_id = $1::uuid',
+      [req.auth.tenantId]
+    );
+    const seatCodeById = new Map(seatsRes.rows.map((s) => [s.id, s.seat_code]));
+    const items = rawItems.map((row) => {
+      const p = row.payload && typeof row.payload === 'object' ? row.payload : null;
+      if (
+        row.action === 'SEAT_TRANSFERRED' &&
+        p &&
+        !Array.isArray(p.fromSeatCodes) &&
+        Array.isArray(p.closedPreviousSeatIds) &&
+        p.closedPreviousSeatIds.length > 0
+      ) {
+        const resolved = p.closedPreviousSeatIds
+          .map((sid) => seatCodeById.get(sid))
+          .filter(Boolean);
+        return { ...row, resolved_from_seat_codes: resolved };
+      }
+      return row;
+    });
     res.json({
       logs: items,
       pageInfo: {

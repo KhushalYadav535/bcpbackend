@@ -159,13 +159,24 @@ test('PD-23..PD-33: Compliance Position All 4 Hierarchies (<3s on 52,800 rows) +
   const ro = await loginDemo('sunita.kulkarni@demobank.in');
   const br = await loginDemo('aarav.mehta@demobank.in');
 
-  // Regression: /api/registers/hierarchy must return 200 with regions, branches, categories (no duplicate join)
+  // Regression: /api/registers/hierarchy must return 200 with regions, branches, categoryOptions (no duplicate join)
   const hierViewerRes = await request(app)
     .get('/api/registers/hierarchy')
     .set(ho.headers);
   assert.equal(hierViewerRes.status, 200, 'HO_VIEWER /api/registers/hierarchy must succeed');
   assert.ok(hierViewerRes.body.regions.length > 0);
   assert.ok(hierViewerRes.body.categories.length > 0);
+  assert.ok(Array.isArray(hierViewerRes.body.categoryOptions) && hierViewerRes.body.categoryOptions.length > 0);
+
+  const firstRoId = hierViewerRes.body.regions[0].id;
+  const hierRoFilteredRes = await request(app)
+    .get(`/api/registers/hierarchy?regionId=${firstRoId}`)
+    .set(ho.headers);
+  assert.equal(hierRoFilteredRes.status, 200);
+  assert.ok(
+    hierRoFilteredRes.body.branches.every((b) => b.region_id === firstRoId),
+    'Hierarchy ?regionId= must strictly return branches in selected RO'
+  );
 
   const regSearchRes = await request(app)
     .get('/api/registers?search=NOMATCHSTRINGXYZ')

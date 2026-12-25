@@ -238,7 +238,7 @@ export async function listRegistersHandler(req, res) {
   const catParams = [];
   const catScope = buildBranchScopeClause(req.auth, 'b', catParams);
   const catRes = await query(
-    `SELECT DISTINCT p.category
+    `SELECT DISTINCT p.category, COALESCE(NULLIF(p.category_hi, ''), p.category) AS category_hi
      FROM compliance_records cr
      JOIN branches b ON b.id = cr.branch_id
      JOIN parameters p ON p.id = cr.parameter_id
@@ -252,6 +252,9 @@ export async function listRegistersHandler(req, res) {
     records: items,
     summary: countsRes.rows[0],
     categories: catRes.rows.map((r) => r.category).filter(Boolean),
+    categoryOptions: catRes.rows
+      .filter((r) => r.category)
+      .map((r) => ({ value: r.category, labelHi: r.category_hi || r.category })),
     pageInfo: {
       limit,
       hasMore,
@@ -392,7 +395,10 @@ router.get(
     );
 
     const catRes = await query(
-      `SELECT DISTINCT p.category FROM parameters p WHERE p.tenant_id = $1::uuid ORDER BY p.category ASC`,
+      `SELECT DISTINCT p.category, COALESCE(NULLIF(p.category_hi, ''), p.category) AS category_hi
+       FROM parameters p
+       WHERE p.tenant_id = $1::uuid
+       ORDER BY p.category ASC`,
       [req.auth.tenantId]
     );
 
@@ -402,6 +408,9 @@ router.get(
       branches,
       summary: summaryRes.rows[0],
       categories: catRes.rows.map((r) => r.category),
+      categoryOptions: catRes.rows
+        .filter((r) => r.category)
+        .map((r) => ({ value: r.category, labelHi: r.category_hi || r.category })),
       totalBranchesInScope,
     });
   })
