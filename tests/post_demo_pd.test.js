@@ -159,6 +159,20 @@ test('PD-23..PD-33: Compliance Position All 4 Hierarchies (<3s on 52,800 rows) +
   const ro = await loginDemo('sunita.kulkarni@demobank.in');
   const br = await loginDemo('aarav.mehta@demobank.in');
 
+  // Regression: /api/registers/hierarchy must return 200 with regions, branches, categories (no duplicate join)
+  const hierViewerRes = await request(app)
+    .get('/api/registers/hierarchy')
+    .set(ho.headers);
+  assert.equal(hierViewerRes.status, 200, 'HO_VIEWER /api/registers/hierarchy must succeed');
+  assert.ok(hierViewerRes.body.regions.length > 0);
+  assert.ok(hierViewerRes.body.categories.length > 0);
+
+  const regSearchRes = await request(app)
+    .get('/api/registers?search=NOMATCHSTRINGXYZ')
+    .set(br.headers);
+  assert.equal(regSearchRes.status, 200);
+  assert.ok(regSearchRes.body.categories.length > 0, 'Categories list must persist even when search returns 0 rows');
+
   // 1. All 4 hierarchy modes execute fast and sum to 52,800 bank-wide
   for (const h of [
     'PARAMETER_RO_BRANCH',
@@ -546,6 +560,13 @@ test('PD-05, PD-15..22 & PD-35..42: Report Scope, Dev OTP Mobile Login, Seats/Tr
   assert.equal(lockedAgain.status, 403);
   assert.equal(lockedAgain.body.code, 'FIELD_LOCKED');
 
+  // Regression P1-6: RO_CHECKER cannot vacate/manage non-BRANCH_USER seats (like RO_CHECKER seat itself)
+  const roVacateSelf = await request(app)
+    .post(`/api/seats/${seatRoBId}/vacate`)
+    .set(sDualRo.headers)
+    .send({ reason: 'Unauthorized self-vacate test' });
+  assert.equal(roVacateSelf.status, 403);
+
   // PD-17 & PD-18: One-screen Transfer revokes both incoming & displaced user sessions & stamps offline_wipe_after
   const transferRes = await request(app)
     .post('/api/seats/transfer')
@@ -564,6 +585,16 @@ test('PD-05, PD-15..22 & PD-35..42: Report Scope, Dev OTP Mobile Login, Seats/Tr
   assert.equal(afterTransferCall.body.code, 'SESSION_REVOKED');
   const wipedFlag = (await migrationPool.query('SELECT offline_wipe_after FROM users WHERE id = $1', [sBr.user.id])).rows[0];
   assert.ok(wipedFlag.offline_wipe_after, 'Transfer must stamp offline_wipe_after');
+
+  // Regression: SEAT_TRANSFERRED audit log stores human-readable fromSeatCodes & personEmpCode
+  const seatBCodeRow = (await migrationPool.query('SELECT seat_code FROM seats WHERE id = $1', [seatBrBId])).rows[0];
+  const trAuditRes = await migrationPool.query(
+    `SELECT payload FROM audit_logs WHERE tenant_id = $1 AND action = 'SEAT_TRANSFERRED' ORDER BY id DESC LIMIT 1`,
+    [tId]
+  );
+  assert.equal(trAuditRes.rows[0].payload.toSeatCode, seatBCodeRow.seat_code);
+  assert.equal(trAuditRes.rows[0].payload.personEmpCode, 'T-BR1');
+  assert.ok(Array.isArray(trAuditRes.rows[0].payload.fromSeatCodes) && trAuditRes.rows[0].payload.fromSeatCodes.length === 1);
 });
 
 test.after(async () => {

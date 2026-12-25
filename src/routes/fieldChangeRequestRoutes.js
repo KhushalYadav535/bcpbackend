@@ -107,6 +107,7 @@ export async function createFieldChangeRequestHandler(req, res) {
 
     const recRes = await client.query(
       `SELECT cr.*, b.region_id, b.code AS branch_code, b.name AS branch_name, b.address AS branch_address,
+              b.attributes AS branch_attributes,
               r.name AS region_name, r.code AS region_code,
               p.code AS parameter_code, pv.fields_schema
        FROM compliance_records cr
@@ -286,20 +287,6 @@ router.post(
          RETURNING *`,
         [fcr.id, req.auth.user.id, req.auth.activeSeatId || null, body.action, body.comment.trim()]
       );
-
-      // PD-41: If HO approved a change to a branch-master-backed ONE_TIME field, update Branch Master & re-sync applicability immediately
-      if (body.decision === 'APPROVED') {
-        await syncBranchMasterFromOneTimeResponses(client, {
-          branchId: fcr.branch_id,
-          fieldsSchema: Array.isArray(fcr.fields_schema) ? fcr.fields_schema : [],
-          responses: { [fcr.field_key]: fcr.proposed_value },
-          actorUserId: req.auth.user.id,
-          actorSeatId: req.auth.activeSeatId,
-          actorRole: req.auth.activeRole,
-          ipAddress: req.ip,
-          triggerRecordId: fcr.record_id,
-        });
-      }
 
       await notifyRoleUsers(client, {
         tenantId: fcr.tenant_id,

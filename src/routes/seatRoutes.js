@@ -19,10 +19,19 @@ function assertCanManageSeat(auth, seatRow) {
     return true;
   }
   if (auth.activeRole === 'RO_CHECKER') {
-    if (seatRow.scope_region_id && seatRow.scope_region_id === auth.regionId) {
+    if (
+      seatRow.role === 'BRANCH_USER' &&
+      seatRow.scope_type === 'BRANCH' &&
+      seatRow.scope_region_id &&
+      seatRow.scope_region_id === auth.regionId
+    ) {
       return true;
     }
-    throw new AppError(404, 'Seat not found in your region', 'NOT_FOUND');
+    throw new AppError(
+      403,
+      'Regional Checker may manage only BRANCH_USER seats within their own region',
+      'FORBIDDEN'
+    );
   }
   throw new AppError(403, 'Insufficient role to manage seats', 'FORBIDDEN');
 }
@@ -576,9 +585,10 @@ router.post(
 
       // Close incoming person's previous active seat(s) unless explicitly adding secondary seat
       let closedPreviousSeatIds = [];
+      let closedPreviousSeatCodes = [];
       if (body.fromSeatId) {
         const fromRes = await client.query(
-          `SELECT sh.*, s.scope_region_id, b.region_id AS branch_region_id
+          `SELECT sh.*, s.seat_code, s.role AS seat_role, s.scope_type, s.scope_region_id, b.region_id AS branch_region_id
            FROM seat_holdings sh
            JOIN seats s ON s.id = sh.seat_id
            LEFT JOIN branches b ON b.id = s.scope_branch_id
@@ -588,6 +598,8 @@ router.post(
         if (fromRes.rows[0]) {
           assertCanManageSeat(req.auth, {
             tenant_id: req.auth.tenantId,
+            role: fromRes.rows[0].seat_role,
+            scope_type: fromRes.rows[0].scope_type,
             scope_region_id: fromRes.rows[0].scope_region_id || fromRes.rows[0].branch_region_id,
           });
           await client.query(
@@ -597,10 +609,11 @@ router.post(
             [fromRes.rows[0].id, req.auth.user.id]
           );
           closedPreviousSeatIds.push(body.fromSeatId);
+          closedPreviousSeatCodes.push(fromRes.rows[0].seat_code);
         }
       } else if (!body.keepExistingSeats || !person.allow_multi_seat) {
         const prevHoldings = await client.query(
-          `SELECT sh.id, sh.seat_id, s.tenant_id, s.scope_region_id, b.region_id AS branch_region_id
+          `SELECT sh.id, sh.seat_id, s.seat_code, s.role AS seat_role, s.scope_type, s.tenant_id, s.scope_region_id, b.region_id AS branch_region_id
            FROM seat_holdings sh
            JOIN seats s ON s.id = sh.seat_id
            LEFT JOIN branches b ON b.id = s.scope_branch_id
@@ -610,6 +623,8 @@ router.post(
         for (const h of prevHoldings.rows) {
           assertCanManageSeat(req.auth, {
             tenant_id: h.tenant_id,
+            role: h.seat_role,
+            scope_type: h.scope_type,
             scope_region_id: h.scope_region_id || h.branch_region_id || null,
           });
           await client.query(
@@ -619,6 +634,7 @@ router.post(
             [h.id, req.auth.user.id]
           );
           closedPreviousSeatIds.push(h.seat_id);
+          closedPreviousSeatCodes.push(h.seat_code);
         }
       }
 
@@ -692,7 +708,10 @@ router.post(
         ipAddress: req.ip,
         payload: {
           personId: person.id,
+          personEmpCode: person.employee_code,
           personName: person.full_name,
+          fromSeatCode: closedPreviousSeatCodes[0] || null,
+          fromSeatCodes: closedPreviousSeatCodes,
           toSeatId: toSeat.id,
           toSeatCode: toSeat.seat_code,
           closedPreviousSeatIds,

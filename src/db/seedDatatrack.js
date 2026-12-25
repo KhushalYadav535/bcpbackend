@@ -65,7 +65,18 @@ export async function seedDatatrackTenant() {
         lat: 23.2332,
         lng: 77.4343,
         category: 'METRO',
-        attributes: { hasLocker: true, hasCurrencyChest: false, hasAtm: true, depositTier: 'TIER_1', staffCount: 22, ifsc: 'DTRK0007101', micr: '462099101' },
+        attributes: {
+          hasLocker: true,
+          hasCurrencyChest: false,
+          hasAtm: true,
+          depositTier: 'TIER_1',
+          staffCount: 22,
+          ifsc: 'DTRK0007101',
+          micr: '462099101',
+          licenceNumber: 'RBI-BPL-DT-2019-101',
+          licenceDate: '2019-04-15',
+          gstin: '23AABCD7101F1Z5',
+        },
       },
       {
         code: 'DT102',
@@ -79,7 +90,18 @@ export async function seedDatatrackTenant() {
         lat: 23.1765,
         lng: 77.4170,
         category: 'URBAN',
-        attributes: { hasLocker: false, hasCurrencyChest: false, hasAtm: true, depositTier: 'TIER_2', staffCount: 14, ifsc: 'DTRK0007102', micr: '462099102' },
+        attributes: {
+          hasLocker: false,
+          hasCurrencyChest: false,
+          hasAtm: true,
+          depositTier: 'TIER_2',
+          staffCount: 14,
+          ifsc: 'DTRK0007102',
+          micr: '462099102',
+          licenceNumber: 'RBI-BPL-DT-2020-102',
+          licenceDate: '2020-06-10',
+          gstin: '23AABCD7101F1Z5',
+        },
       },
       {
         code: 'DT103',
@@ -93,7 +115,18 @@ export async function seedDatatrackTenant() {
         lat: 23.2290,
         lng: 77.4377,
         category: 'URBAN',
-        attributes: { hasLocker: false, hasCurrencyChest: false, hasAtm: false, depositTier: 'TIER_2', staffCount: 11, ifsc: 'DTRK0007103', micr: '462099103' },
+        attributes: {
+          hasLocker: false,
+          hasCurrencyChest: false,
+          hasAtm: false,
+          depositTier: 'TIER_2',
+          staffCount: 11,
+          ifsc: 'DTRK0007103',
+          micr: '462099103',
+          licenceNumber: 'RBI-BPL-DT-2021-103',
+          licenceDate: '2021-01-20',
+          gstin: '23AABCD7101F1Z5',
+        },
       },
       {
         code: 'DT201',
@@ -107,7 +140,18 @@ export async function seedDatatrackTenant() {
         lat: 22.7533,
         lng: 75.8937,
         category: 'METRO',
-        attributes: { hasLocker: true, hasCurrencyChest: true, hasAtm: true, depositTier: 'TIER_1', staffCount: 26, ifsc: 'DTRK0007201', micr: '452099201' },
+        attributes: {
+          hasLocker: true,
+          hasCurrencyChest: true,
+          hasAtm: true,
+          depositTier: 'TIER_1',
+          staffCount: 26,
+          ifsc: 'DTRK0007201',
+          micr: '452099201',
+          licenceNumber: 'RBI-IND-DT-2018-201',
+          licenceDate: '2018-09-01',
+          gstin: '23AABCD7101F1Z5',
+        },
       },
     ];
     const branchMap = {};
@@ -628,6 +672,7 @@ export async function seedDatatrackTenant() {
             options: [],
             required: true,
             captureMode: 'ONE_TIME',
+            prefillSource: 'branch.attributes.licenceNumber',
           },
           {
             key: 'licence_date',
@@ -637,6 +682,7 @@ export async function seedDatatrackTenant() {
             options: [],
             required: true,
             captureMode: 'ONE_TIME',
+            prefillSource: 'branch.attributes.licenceDate',
           },
           {
             key: 'licence_photo',
@@ -669,6 +715,7 @@ export async function seedDatatrackTenant() {
             options: [],
             required: true,
             captureMode: 'ONE_TIME',
+            prefillSource: 'branch.attributes.gstin',
           },
           {
             key: 'gstin_photo',
@@ -735,6 +782,13 @@ export async function seedDatatrackTenant() {
               userMap['DT-HOSUP'].id,
               userMap['DT-HOAPP'].id,
             ]
+          )
+        ).rows[0];
+      } else if (['GN-04', 'GN-05', 'GN-07'].includes(p.code)) {
+        pvRow = (
+          await client.query(
+            'UPDATE parameter_versions SET fields_schema = $2 WHERE id = $1 RETURNING *',
+            [pvRow.id, JSON.stringify(p.fields)]
           )
         ).rows[0];
       }

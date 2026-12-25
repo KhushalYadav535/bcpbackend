@@ -139,7 +139,7 @@ export async function listRegistersHandler(req, res) {
   if (req.query.search) {
     params.push(`%${req.query.search.trim()}%`);
     conds.push(
-      `(cr.record_code ILIKE $${params.length} OR p.code ILIKE $${params.length} OR pv.title ILIKE $${params.length} OR b.name ILIKE $${params.length} OR b.code ILIKE $${params.length})`
+      `(cr.record_code ILIKE $${params.length} OR p.code ILIKE $${params.length} OR pv.title ILIKE $${params.length} OR COALESCE(pv.title_hi, '') ILIKE $${params.length} OR p.category ILIKE $${params.length} OR COALESCE(p.category_hi, '') ILIKE $${params.length} OR b.name ILIKE $${params.length} OR b.code ILIKE $${params.length} OR COALESCE(b.city, '') ILIKE $${params.length} OR r.code ILIKE $${params.length} OR r.name ILIKE $${params.length} OR COALESCE(b.attributes->>'ifsc', '') ILIKE $${params.length})`
     );
   }
 
@@ -235,10 +235,23 @@ export async function listRegistersHandler(req, res) {
     scopeParams
   );
 
+  const catParams = [];
+  const catScope = buildBranchScopeClause(req.auth, 'b', catParams);
+  const catRes = await query(
+    `SELECT DISTINCT p.category
+     FROM compliance_records cr
+     JOIN branches b ON b.id = cr.branch_id
+     JOIN parameters p ON p.id = cr.parameter_id
+     WHERE ${catScope.clause}
+     ORDER BY p.category ASC`,
+    catParams
+  );
+
   res.json({
     serverTime: new Date().toISOString(),
     records: items,
     summary: countsRes.rows[0],
+    categories: catRes.rows.map((r) => r.category).filter(Boolean),
     pageInfo: {
       limit,
       hasMore,
@@ -352,7 +365,6 @@ router.get(
          LEFT JOIN compliance_records cr ON cr.branch_id = b.id
          LEFT JOIN parameters p ON p.id = cr.parameter_id
          LEFT JOIN parameter_versions pv ON pv.id = cr.current_parameter_version_id
-         LEFT JOIN parameters p ON p.id = cr.parameter_id
          WHERE ${brConds.join(' AND ')}
          GROUP BY b.id, b.code, b.name, b.name_hi, b.region_id, r.code, r.name, b.city, b.attributes
          ORDER BY b.code ASC`,
